@@ -114,20 +114,17 @@ static local_memcache_t *rb_lmc_check_handle_access(mrb_state *mrb, rb_lmc_handl
 /* :nodoc: */
 static void rb_lmc_cache_destructor(mrb_state *mrb, void *p)
 {
-  rb_lmc_handle_t *h;
+  rb_lmc_handle_t *h = (rb_lmc_handle_t *)p;
   lmc_error_t e;
 
-  h = (rb_lmc_handle_t *)p;
-  if (!h || (h->open == 0) || !h->lmc)
+  if (!h)
     return;
 
-  if (!local_memcache_free(h->lmc, &e)) {
-    mrb_free(mrb, p);
-    rb_lmc_raise_exception(mrb, &e);
-    return;
-  }
+  /* The GC calls this, so an error of the pool cannot be raised here */
+  if (h->open && h->lmc)
+    local_memcache_free(h->lmc, &e);
 
-  mrb_free(mrb, p);
+  mrb_free(mrb, h);
 }
 
 #define LMC_CACHE_KEY "$lmc_cache"
