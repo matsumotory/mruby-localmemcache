@@ -97,6 +97,10 @@ write to: other users can still take a name in the shared directory first.
 `Cache.new` opens the file of `:filename` as it is, whoever owns it, and
 follows symbolic links to it.
 
+A pool takes disk space only for what is in it. When the disk has no room for
+more, `cache[key] = value` raises `Cache::MemoryPoolFull` on Linux, as it does
+when the pool is full, and `Cache.new` raises `Cache::ShmError`.
+
 `:size_mb` is the size of a new pool. A pool keeps the size that it was made
 with: `Cache.new` with another `:size_mb` opens the whole pool as it is. To make
 it larger, call `cache.clear` on a handle with the larger `:size_mb`, or remove

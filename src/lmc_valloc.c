@@ -12,7 +12,7 @@
 #include <sys/mman.h>
 
 #include "lmc_valloc.h"
-#include "lmc_lock.h"
+#include "lmc_shm.h"
 #include "lmc_common.h"
 
 #undef lmc_valloc
@@ -226,6 +226,9 @@ size_t lmc_valloc(void *base, size_t size)
   size_t r = 0;
   if (c->size - s < sizeof(lmc_mem_chunk_descriptor_t)) {
     s = c->size;
+  }
+  if (!lmc_shm_reserve((size_t)((void *)c - base) + c->size - s, s)) {
+    return 0;
   }
   // -----------------           -------------------
   // | chunk         |   wanted: |                 |

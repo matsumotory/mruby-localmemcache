@@ -2,6 +2,11 @@
  * Copyright (c) 2009, Sven C. Koehler
  */
 
+/* for fallocate() of Linux */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -216,6 +221,7 @@ int lmc_shm_map(lmc_shm_t *mc, size_t size, lmc_error_t *e)
 {
   struct stat st;
   void *base;
+  unsigned char *reserved;
   if (!lmc_handle_error(fstat(mc->fd, &st) == -1, "fstat", "ShmError", mc->namespace, e))
     return 0;
   if ((size_t)st.st_size < size) {
@@ -224,9 +230,16 @@ int lmc_shm_map(lmc_shm_t *mc, size_t size, lmc_error_t *e)
     if (!lmc_handle_error(write(mc->fd, "", 1) != 1, "write", "ShmError", mc->namespace, e))
       return 0;
   }
+  reserved = calloc(1, size / LMC_SHM_STEP / 8 + 1);
+  if (!reserved)
+    return STD_OUT_OF_MEMORY_ERROR("lmc_shm_map");
   base = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, mc->fd, (off_t)0);
-  if (!lmc_handle_error(base == MAP_FAILED, "mmap", "ShmError", mc->namespace, e))
+  if (!lmc_handle_error(base == MAP_FAILED, "mmap", "ShmError", mc->namespace, e)) {
+    free(reserved);
     return 0;
+  }
+  free(mc->reserved);
+  mc->reserved = reserved;
   if (mc->base)
     munmap(mc->base, mc->size);
   mc->base = base;
@@ -234,10 +247,54 @@ int lmc_shm_map(lmc_shm_t *mc, size_t size, lmc_error_t *e)
   return 1;
 }
 
+/* The pool that this process has locked */
+static lmc_shm_t *lmc_shm_locked;
+
+void lmc_shm_use(lmc_shm_t *mc)
+{
+  lmc_shm_locked = mc;
+}
+
+#ifdef FALLOC_FL_KEEP_SIZE
+static int lmc_shm_is_reserved(const lmc_shm_t *mc, size_t step)
+{
+  return (mc->reserved[step / 8] >> (step % 8)) & 1;
+}
+#endif
+
+int lmc_shm_reserve(size_t offset, size_t size)
+{
+#ifdef FALLOC_FL_KEEP_SIZE
+  lmc_shm_t *mc = lmc_shm_locked;
+  size_t first, step, end = (offset + size - 1) / LMC_SHM_STEP + 1;
+  int r;
+
+  for (step = offset / LMC_SHM_STEP; mc && step < end; step++) {
+    if (lmc_shm_is_reserved(mc, step))
+      continue;
+    for (first = step; step + 1 < end && !lmc_shm_is_reserved(mc, step + 1);)
+      step++;
+    offset = first * LMC_SHM_STEP;
+    size = (step + 1) * LMC_SHM_STEP;
+    size = (size > mc->size ? mc->size : size) - offset;
+    do {
+      r = fallocate(mc->fd, 0, offset, size);
+    } while (r == -1 && errno == EINTR);
+    /* a file system that cannot do this returns another error, and is used as it is */
+    if (r == -1 && (errno == ENOSPC || errno == EDQUOT))
+      return 0;
+    for (; first <= step; first++)
+      mc->reserved[first / 8] |= 1 << (first % 8);
+  }
+#endif
+  return 1;
+}
+
 int lmc_shm_destroy(lmc_shm_t *mc, lmc_error_t *e)
 {
   int r = lmc_handle_error(mc->base && munmap(mc->base, mc->size) == -1, "munmap", "ShmError", 0, e);
   lmc_lock_close(mc->fd);
+  free(mc->reserved);
   free(mc);
   return r;
 }

@@ -7,6 +7,7 @@
 #include <string.h>
 #include "lmc_valloc.h"
 #include "lmc_shm.h"
+#include <errno.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -113,10 +114,14 @@ static int lmc_init_pool(local_memcache_t *lmc, lmc_error_t *e)
 {
   lmc_mem_descriptor_t *md = lmc->base;
 
-  /* without a hashtable until it is ready, for lmc_recover() */
-  lmc_init_memory(lmc->base, lmc->shm->size);
-  md->va_hash = ht_hash_create(lmc->base, e);
-  return md->va_hash != 0;
+  if (lmc_shm_reserve(0, sizeof(lmc_mem_descriptor_t) + sizeof(lmc_mem_chunk_descriptor_t))) {
+    /* without a hashtable until it is ready, for lmc_recover() */
+    lmc_init_memory(lmc->base, lmc->shm->size);
+    if ((md->va_hash = ht_hash_create(lmc->base, e)) != 0)
+      return 1;
+  }
+  errno = ENOSPC;
+  return lmc_handle_error(1, "fallocate", "ShmError", lmc->namespace, e);
 }
 
 /*
@@ -146,6 +151,20 @@ static int lmc_recover(local_memcache_t *lmc, lmc_error_t *e)
   if (ht_rebuild(lmc->base, md->va_hash))
     return 1;
   return lmc_damaged(lmc, e);
+}
+
+static int lmc_lock(local_memcache_t *lmc, lmc_error_t *e)
+{
+  if (!lmc_lock_obtain(lmc->shm->fd, lmc->namespace, e))
+    return 0;
+  lmc_shm_use(lmc->shm);
+  return 1;
+}
+
+static void lmc_unlock(local_memcache_t *lmc)
+{
+  lmc_shm_use(NULL);
+  lmc_lock_release(lmc->shm->fd);
 }
 
 /* The start of an operation, with the lock of the pool */
@@ -179,7 +198,7 @@ static local_memcache_t *__local_memcache_create(const char *namespace, size_t s
   }
   if ((lmc->shm = lmc_shm_open(lmc->namespace, e)) == NULL)
     goto failed;
-  if (!lmc_lock_obtain(lmc->shm->fd, lmc->namespace, e))
+  if (!lmc_lock(lmc, e))
     goto failed;
   /* a pool keeps the size that it was made with */
   if (!lmc_read_size(lmc, &pool_size, e) || !lmc_map(lmc, pool_size > size ? pool_size : size, e))
@@ -196,7 +215,7 @@ static local_memcache_t *__local_memcache_create(const char *namespace, size_t s
   return lmc;
 
 release_and_fail:
-  lmc_lock_release(lmc->shm->fd);
+  lmc_unlock(lmc);
 failed:
   local_memcache_free(lmc, NULL);
   return NULL;
@@ -219,10 +238,10 @@ local_memcache_t *local_memcache_create(const char *namespace, const char *filen
 
 int lmc_lock_shm_region(const char *who, local_memcache_t *lmc)
 {
-  if (!lmc_lock_obtain(lmc->shm->fd, lmc->namespace, &lmc->error))
+  if (!lmc_lock(lmc, &lmc->error))
     return 0;
   if (!lmc_begin(lmc, &lmc->error)) {
-    lmc_lock_release(lmc->shm->fd);
+    lmc_unlock(lmc);
     return 0;
   }
   return 1;
@@ -233,7 +252,7 @@ int lmc_unlock_shm_region(const char *who, local_memcache_t *lmc)
   int r;
   LMC_IN_ORDER;
   r = lmc_release_lock_flag(lmc->base, &lmc->error);
-  lmc_lock_release(lmc->shm->fd);
+  lmc_unlock(lmc);
   return r;
 }
 
