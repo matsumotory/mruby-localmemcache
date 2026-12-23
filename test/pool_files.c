@@ -2,19 +2,25 @@
 ** pool_files.c - test helper: the files that the pools of Cache are in
 **
 ** The tests in cache.rb use the module PoolFiles to choose the directory of
-** the namespaces (LMC_NAMESPACES_ROOT_PATH), and to make and look at the files
-** and links in it.
+** the namespaces (LMC_NAMESPACES_ROOT_PATH), to make and look at the files and
+** links in it, and to use a pool from other processes.
 */
 
 #include <mruby.h>
 #include <mruby/string.h>
+#include <mruby/array.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "../src/lmc_shm.h"
+#include "../src/localmemcache.h"
 
 static mrb_value pool_files_check(mrb_state *mrb, int ret, const char *what)
 {
@@ -152,6 +158,157 @@ static mrb_value pool_files_root_p(mrb_state *mrb, mrb_value self)
   return mrb_bool_value(geteuid() == 0);
 }
 
+/* The pipe with which a child process tells its parent to go on */
+static int pool_files_ready_fd = -1;
+
+/*
+ * Runs the block in a child process, as the user uid unless it is nil, and
+ * goes on when the child calls PoolFiles.ready or ends. The block must not
+ * raise. PoolFiles.result has the String that it returns.
+ */
+static mrb_value pool_files_start(mrb_state *mrb, mrb_value self)
+{
+  mrb_value uid, block, ret, values[2];
+  int ready[2], out[2];
+  char c;
+  pid_t pid;
+
+  mrb_get_args(mrb, "o&!", &uid, &block);
+  pool_files_check(mrb, pipe(ready), "pipe");
+  pool_files_check(mrb, pipe(out), "pipe");
+  pid = fork();
+  pool_files_check(mrb, pid, "fork");
+  if (pid == 0) {
+    close(ready[0]);
+    close(out[0]);
+    pool_files_ready_fd = ready[1];
+    if (mrb_nil_p(uid) || (setgid(mrb_fixnum(uid)) == 0 && setuid(mrb_fixnum(uid)) == 0)) {
+      ret = mrb_obj_as_string(mrb, mrb_yield(mrb, block, mrb_nil_value()));
+      if (write(out[1], RSTRING_PTR(ret), RSTRING_LEN(ret)) == RSTRING_LEN(ret))
+        _exit(0);
+    }
+    _exit(1);
+  }
+  close(ready[1]);
+  close(out[1]);
+  while (read(ready[0], &c, 1) == -1 && errno == EINTR)
+    ;
+  close(ready[0]);
+  values[0] = mrb_fixnum_value(pid);
+  values[1] = mrb_fixnum_value(out[0]);
+  return mrb_ary_new_from_values(mrb, 2, values);
+}
+
+static mrb_value pool_files_ready(mrb_state *mrb, mrb_value self)
+{
+  close(pool_files_ready_fd);
+  pool_files_ready_fd = -1;
+  return mrb_nil_value();
+}
+
+/* Waits for a child of PoolFiles.start: nil when it did not end by itself */
+static mrb_value pool_files_result(mrb_state *mrb, mrb_value self)
+{
+  mrb_value *child;
+  mrb_int len;
+  char data[256];
+  int fd, n, size = 0, status = 0;
+
+  mrb_get_args(mrb, "a", &child, &len);
+  fd = mrb_fixnum(child[1]);
+  while (size < (int)sizeof(data)) {
+    n = read(fd, data + size, sizeof(data) - size);
+    if (n == -1 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    size += n;
+  }
+  close(fd);
+  while (waitpid(mrb_fixnum(child[0]), &status, 0) == -1 && errno == EINTR)
+    ;
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return mrb_nil_value();
+  }
+  return mrb_str_new(mrb, data, size);
+}
+
+static mrb_value pool_files_kill(mrb_state *mrb, mrb_value self)
+{
+  mrb_value *child;
+  mrb_int len;
+
+  mrb_get_args(mrb, "a", &child, &len);
+  return pool_files_check(mrb, kill(mrb_fixnum(child[0]), SIGKILL), "kill");
+}
+
+static mrb_value pool_files_sleep(mrb_state *mrb, mrb_value self)
+{
+  mrb_int ms;
+  struct timespec left;
+
+  mrb_get_args(mrb, "i", &ms);
+  left.tv_sec = ms / 1000;
+  left.tv_nsec = ms % 1000 * 1000000;
+  while (nanosleep(&left, &left) == -1 && errno == EINTR)
+    ;
+  return mrb_nil_value();
+}
+
+/* Milliseconds */
+static mrb_value pool_files_clock(mrb_state *mrb, mrb_value self)
+{
+  struct timespec now;
+
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return mrb_fixnum_value((mrb_int)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+}
+
+static void pool_files_on_alarm(int sig)
+{
+}
+
+/* SIGALRM each ms milliseconds, as from timer_resolution of nginx; 0 ends it */
+static mrb_value pool_files_alarm(mrb_state *mrb, mrb_value self)
+{
+  mrb_int ms;
+  struct sigaction sa;
+  struct itimerval it;
+
+  mrb_get_args(mrb, "i", &ms);
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = pool_files_on_alarm;
+  pool_files_check(mrb, sigaction(SIGALRM, &sa, NULL), "sigaction");
+  it.it_value.tv_sec = it.it_interval.tv_sec = ms / 1000;
+  it.it_value.tv_usec = it.it_interval.tv_usec = ms % 1000 * 1000;
+  return pool_files_check(mrb, setitimer(ITIMER_REAL, &it, NULL), "setitimer");
+}
+
+/* The pool that this process has locked with PoolFiles.hold */
+static local_memcache_t *pool_files_held;
+
+/* Leaves the pool of the namespace name in the middle of an operation */
+static mrb_value pool_files_hold(mrb_state *mrb, mrb_value self)
+{
+  const char *name;
+  lmc_error_t e;
+
+  mrb_get_args(mrb, "z", &name);
+  pool_files_held = local_memcache_create(name, 0, 1, 0, &e);
+  return mrb_bool_value(pool_files_held && lmc_lock_shm_region("test", pool_files_held));
+}
+
+/* Ends the operation: false when the pool was not locked any more */
+static mrb_value pool_files_release(mrb_state *mrb, mrb_value self)
+{
+  lmc_error_t e;
+  int r = lmc_unlock_shm_region("test", pool_files_held);
+
+  local_memcache_free(pool_files_held, &e);
+  pool_files_held = NULL;
+  return mrb_bool_value(r);
+}
+
 void mrb_mruby_cache_gem_test(mrb_state *mrb)
 {
   struct RClass *m = mrb_define_module(mrb, "PoolFiles");
@@ -169,4 +326,13 @@ void mrb_mruby_cache_gem_test(mrb_state *mrb)
   mrb_define_module_function(mrb, m, "umask", pool_files_umask, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, m, "shared_directory?", pool_files_shared_directory_p, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, m, "root?", pool_files_root_p, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, m, "start", pool_files_start, MRB_ARGS_REQ(1) | MRB_ARGS_BLOCK());
+  mrb_define_module_function(mrb, m, "ready", pool_files_ready, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, m, "result", pool_files_result, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, m, "kill", pool_files_kill, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, m, "sleep", pool_files_sleep, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, m, "clock", pool_files_clock, MRB_ARGS_NONE());
+  mrb_define_module_function(mrb, m, "alarm", pool_files_alarm, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, m, "hold", pool_files_hold, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, m, "release", pool_files_release, MRB_ARGS_NONE());
 }

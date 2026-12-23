@@ -292,3 +292,171 @@ assert('the directory of the namespaces') do
     ["new", "link", "file", ""].each { |name| PoolFiles.remove "#{dir}/#{name}" }
   end
 end
+
+# The tests from here on use a pool from several processes. A child sends back
+# what its block returns, or the class of the exception that it raises.
+def pool_child(uid = nil, &block)
+  PoolFiles.start(uid) do
+    begin
+      block.call.inspect
+    rescue => e
+      e.class.inspect
+    end
+  end
+end
+
+# A directory for the pools of the block, which a user other than root can use as well
+def with_pools(*names)
+  dir = PoolFiles.setup
+  begin
+    yield dir
+  ensure
+    PoolFiles.reset
+    names.each { |name| PoolFiles.remove "#{dir}/#{name}.lmc" }
+    PoolFiles.remove dir
+  end
+end
+
+def seconds
+  start = PoolFiles.clock
+  yield
+  (PoolFiles.clock - start) / 1000.0
+end
+
+# A child process has the pool in the middle of an operation for ms milliseconds
+def holding(name, ms)
+  child = pool_child do
+    held = PoolFiles.hold(name)
+    PoolFiles.ready
+    PoolFiles.sleep ms
+    [held, PoolFiles.release]
+  end
+  yield
+  # the pool was locked for this child until the end
+  assert_equal "[true, true]", PoolFiles.result(child)
+end
+
+assert('Cache waits while another process uses the pool') do
+  with_pools("wait") do
+    c = Cache.new :namespace => "wait", :size_mb => 1
+    c["key"] = "value"
+
+    [0, 20].each do |alarm|
+      begin
+        PoolFiles.alarm alarm
+        holding("wait", 300) { assert_equal "value", c["key"] }
+        holding("wait", 300) { assert_equal "value", c.get("key") }
+        holding("wait", 300) { c["key2"] = "value2" }
+        holding("wait", 300) { assert_true c.delete("key2") }
+      ensure
+        PoolFiles.alarm 0
+      end
+      assert_nil c["key2"]
+      assert_equal "value", c["key"]
+    end
+    c.close
+  end
+end
+
+assert('Cache raises when it cannot get the pool') do
+  with_pools("busy") do
+    c = Cache.new :namespace => "busy", :size_mb => 1
+    c["key"] = "value"
+    # each of them waits for 2 seconds
+    holding("busy", 7000) do
+      assert_raise(Cache::LockTimedOut) { c["key"] }
+      assert_raise(Cache::LockTimedOut) { c.delete "key" }
+      assert_raise(Cache::LockTimedOut) { Cache.new :namespace => "busy", :size_mb => 1 }
+    end
+    assert_equal "value", c["key"]
+    c.close
+  end
+end
+
+assert('Cache.new for each use of a pool') do
+  with_pools("each") do
+    Cache.new(:namespace => "each", :size_mb => 1)["key"] = "value"
+    # the GC frees the handles of the uses before
+    took = seconds do
+      100.times { assert_equal "value", Cache.new(:namespace => "each", :size_mb => 1)["key"] }
+    end
+    assert_true took < 2
+
+    # and does not wait for the pool
+    holding("each", 1000) { assert_true seconds { GC.start } < 0.5 }
+    assert_equal "value", Cache.new(:namespace => "each", :size_mb => 1)["key"]
+    GC.start
+  end
+end
+
+assert('Cache after a process that ended in the middle of an operation') do
+  with_pools("ended") do |dir|
+    c = Cache.new :namespace => "ended", :size_mb => 1
+    c["key"] = "value"
+
+    # as the user of the workers of nginx, whose master process is root
+    (PoolFiles.root? ? [nil, 12345] : [nil]).each do |uid|
+      2.times do
+        assert_equal "true", PoolFiles.result(pool_child { PoolFiles.hold("ended") })
+        took = seconds do
+          child = pool_child(uid) { [c["key"], c["key"], (c["other"] = "value2"), c["other"], c.delete("other")] }
+          assert_equal '["value", "value", "value2", "value2", true]', PoolFiles.result(child)
+        end
+        assert_true took < 1
+        assert_equal "value", c["key"]
+        assert_equal 1, c.size
+        assert_true c.check_consistency
+      end
+    end
+
+    # a new handle, as of the next start of nginx
+    assert_equal "true", PoolFiles.result(pool_child { PoolFiles.hold("ended") })
+    took = seconds do
+      d = Cache.new :namespace => "ended", :size_mb => 1
+      assert_equal "value", d["key"]
+      d.close
+    end
+    assert_true took < 1
+    c.close
+  end
+end
+
+assert('Cache after processes that ended anywhere in an operation') do
+  with_pools("killed") do
+    c = Cache.new :namespace => "killed", :size_mb => 1
+    c["key"] = "value"
+    free = c.shm_status[:free_bytes]
+    names = (0..40).map { |i| "name#{i}" } + SAME_BUCKET[1]
+
+    40.times do |round|
+      children = (0..2).map do |i|
+        pool_child do
+          PoolFiles.ready
+          n = round + i
+          loop do
+            name = names[n * 7 % names.size]
+            n % 3 == 0 ? c.delete(name) : c[name] = "#{name}:" + "v" * (n * 13 % 200)
+            n += 1
+          end
+        end
+      end
+      PoolFiles.sleep 5 + round % 7
+      children.each { |child| PoolFiles.kill child }
+      children.each { |child| assert_nil PoolFiles.result(child) }
+
+      # each key has a whole value or none, and the number of the keys is right
+      found = names.select { |name| c[name] }
+      found.each do |name|
+        value = c[name]
+        assert_equal "#{name}:" + "v" * (value.size - name.size - 1), value
+      end
+      assert_equal "value", c["key"]
+      assert_equal found.size + 1, c.size
+      assert_true c.check_consistency
+    end
+
+    names.each { |name| c.delete name }
+    assert_equal free, c.shm_status[:free_bytes]
+    c.close
+  end
+end
