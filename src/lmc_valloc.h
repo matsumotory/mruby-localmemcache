@@ -53,5 +53,6 @@ lmc_log_descriptor_t *lmc_log_op(void *base, int opid);
 void lmc_log_finish(void *base);
 void lmc_set_min_alloc_size(void *base, size_t s);
 int lmc_is_va_valid(void *base, size_t va);
+size_t lmc_total_shm_size(void *base);
 
 #endif

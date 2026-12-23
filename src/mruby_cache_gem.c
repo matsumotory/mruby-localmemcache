@@ -378,6 +378,11 @@ static mrb_value Cache__close(mrb_state *mrb, mrb_value self)
 static mrb_value Cache__size(mrb_state *mrb, mrb_value self)
 {
   local_memcache_t *lmc = get_Cache(mrb, self);
+  if (!lmc_follow(lmc, &lmc->error))
+    rb_lmc_raise_exception(mrb, &lmc->error);
+  /* another process is about to clear it */
+  if (lmc->va_hash == 0)
+    return mrb_fixnum_value(0);
   ht_hash_t *ht = lmc->base + lmc->va_hash;
   return mrb_fixnum_value(ht->size);
 }
@@ -450,8 +455,9 @@ static mrb_value Cache__check_consistency(mrb_state *mrb, mrb_value self)
  *
  *  == Default sizes of memory pools
  *
- *  The default size for memory pools is 1024 (MB). It cannot be changed later,
- *  so choose a size that will provide enough space for all your data.  You
+ *  The default size for memory pools is 1024 (MB). A pool keeps the size that
+ *  it was made with, whatever size a later handle asks for, so choose a size
+ *  that will provide enough space for all your data.  You
  *  might consider setting this size to the maximum filesize of your
  *  filesystem.  Also note that while these memory pools may look large on your
  *  disk, they really aren't, because with sparse files only those parts of the

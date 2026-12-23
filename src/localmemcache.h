@@ -58,8 +58,9 @@ void lmc_init();
  *
  *  == Default sizes of memory pools
  *
- *  The default size for memory pools is 1024 (MB). It cannot be changed later,
- *  so choose a size that will provide enough space for all your data.  You
+ *  The default size for memory pools is 1024 (MB). A pool keeps the size that
+ *  it was made with, whatever size a later handle asks for, so choose a size
+ *  that will provide enough space for all your data.  You
  *  might consider setting this size to the maximum filesize of your
  *  filesystem.  Also note that while these memory pools may look large on your
  *  disk, they really aren't, because with sparse files only those parts of the
@@ -85,7 +86,6 @@ void lmc_init();
 
 typedef struct {
   char *namespace;
-  size_t size;
   lmc_shm_t *shm;
   size_t va_hash;
   void *base;
@@ -216,6 +216,12 @@ int local_memcache_random_pair_new(local_memcache_t *lmc, char **r_key, size_t *
 int local_memcache_drop_namespace(const char *namespace, const char *filename, int force, lmc_error_t *e);
 /* internal, do not use */
 const char *__local_memcache_get_by_no_lock(local_memcache_t *lmc, const char *key, size_t n_key, size_t *n_value);
+
+/*
+ * internal, do not use: goes on with a pool that another process has cleared
+ * and made larger. va_hash is 0 while the other process does that.
+ */
+int lmc_follow(local_memcache_t *lmc, lmc_error_t *e);
 
 /* internal, do not use */
 int lmc_lock_shm_region(const char *who, local_memcache_t *lmc);

@@ -97,6 +97,11 @@ write to: other users can still take a name in the shared directory first.
 `Cache.new` opens the file of `:filename` as it is, whoever owns it, and
 follows symbolic links to it.
 
+`:size_mb` is the size of a new pool. A pool keeps the size that it was made
+with: `Cache.new` with another `:size_mb` opens the whole pool as it is. To make
+it larger, call `cache.clear` on a handle with the larger `:size_mb`, or remove
+the pool with `Cache.drop`.
+
 ## Several processes
 
 One process at a time reads or writes a pool, with a lock on its file (fcntl).

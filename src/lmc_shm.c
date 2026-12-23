@@ -178,15 +178,14 @@ failed:
   return -1;
 }
 
-lmc_shm_t *lmc_shm_create(const char *namespace, size_t size, lmc_error_t *e)
+lmc_shm_t *lmc_shm_open(const char *namespace, lmc_error_t *e)
 {
   lmc_shm_t *mc = calloc(1, sizeof(lmc_shm_t));
   if (!mc) {
-    STD_OUT_OF_MEMORY_ERROR("lmc_shm_create");
+    STD_OUT_OF_MEMORY_ERROR("lmc_shm_open");
     return NULL;
   }
   snprintf((char *)&mc->namespace, 1023, "%s", namespace);
-  mc->size = size;
 
   char fn[1024];
   lmc_file_path_for_namespace((char *)&fn, mc->namespace);
@@ -194,29 +193,42 @@ lmc_shm_t *lmc_shm_create(const char *namespace, size_t size, lmc_error_t *e)
     /* the file that the program names, wherever it is */
     mc->fd = lmc_shm_open_or_create(AT_FDCWD, fn, 0, 0);
     if (!lmc_handle_error(mc->fd == -1, "open", "ShmError", fn, e))
-      goto open_failed;
+      goto failed;
   } else if ((mc->fd = lmc_shm_open_namespace(mc->namespace, fn, e)) == -1) {
-    goto open_failed;
+    goto failed;
   }
-  if (!lmc_handle_error(lseek(mc->fd, mc->size - 1, SEEK_SET) == -1, "lseek", "ShmError", fn, e))
-    goto failed;
-  if (!lmc_handle_error(write(mc->fd, "", 1) != 1, "write", "ShmError", fn, e))
-    goto failed;
-  mc->base = mmap(0, mc->size, PROT_READ | PROT_WRITE, MAP_SHARED, mc->fd, (off_t)0);
-  if (!lmc_handle_error(mc->base == MAP_FAILED, "mmap", "ShmError", fn, e))
-    goto failed;
   return mc;
 
 failed:
-  close(mc->fd);
-open_failed:
   free(mc);
   return NULL;
 }
 
+int lmc_shm_map(lmc_shm_t *mc, size_t size, lmc_error_t *e)
+{
+  struct stat st;
+  void *base;
+  if (!lmc_handle_error(fstat(mc->fd, &st) == -1, "fstat", "ShmError", mc->namespace, e))
+    return 0;
+  if ((size_t)st.st_size < size) {
+    if (!lmc_handle_error(lseek(mc->fd, size - 1, SEEK_SET) == -1, "lseek", "ShmError", mc->namespace, e))
+      return 0;
+    if (!lmc_handle_error(write(mc->fd, "", 1) != 1, "write", "ShmError", mc->namespace, e))
+      return 0;
+  }
+  base = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, mc->fd, (off_t)0);
+  if (!lmc_handle_error(base == MAP_FAILED, "mmap", "ShmError", mc->namespace, e))
+    return 0;
+  if (mc->base)
+    munmap(mc->base, mc->size);
+  mc->base = base;
+  mc->size = size;
+  return 1;
+}
+
 int lmc_shm_destroy(lmc_shm_t *mc, lmc_error_t *e)
 {
-  int r = lmc_handle_error(munmap(mc->base, mc->size) == -1, "munmap", "ShmError", 0, e);
+  int r = lmc_handle_error(mc->base && munmap(mc->base, mc->size) == -1, "munmap", "ShmError", 0, e);
   lmc_lock_close(mc->fd);
   free(mc);
   return r;

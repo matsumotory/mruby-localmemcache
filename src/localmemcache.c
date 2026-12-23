@@ -7,7 +7,9 @@
 #include <string.h>
 #include "lmc_valloc.h"
 #include "lmc_shm.h"
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 void lmc_init()
 {
@@ -61,12 +63,58 @@ int local_memcache_drop_namespace(const char *namespace, const char *filename, i
   return 1;
 }
 
+static int lmc_damaged(local_memcache_t *lmc, lmc_error_t *e)
+{
+  return lmc_handle_error_with_err_string("local_memcache", "The memory pool is damaged, remove its file",
+                                          "RecoveryFailed", lmc->namespace, e);
+}
+
+/* The size of the pool in the file: 0 when the file has none yet */
+static int lmc_read_size(local_memcache_t *lmc, size_t *size, lmc_error_t *e)
+{
+  lmc_mem_descriptor_t md;
+  struct stat st;
+
+  *size = 0;
+  if (!lmc_handle_error(fstat(lmc->shm->fd, &st) == -1, "fstat", "ShmError", lmc->namespace, e))
+    return 0;
+  if (pread(lmc->shm->fd, &md, sizeof(md), 0) != sizeof(md) || !is_lmc_already_initialized(&md))
+    return 1;
+  if (md.version > LMC_DB_VERSION)
+    return lmc_handle_error_with_err_string("local_memcache_create", "DB version is incompatible",
+                                            "DBVersionNotSupported", 0, e);
+  if (md.total_size > (size_t)st.st_size - sizeof(md) || md.total_size < sizeof(ht_hash_t) ||
+      md.va_hash > md.total_size - sizeof(ht_hash_t) || (md.va_hash != 0 && md.va_hash < sizeof(md)))
+    return lmc_damaged(lmc, e);
+  *size = md.total_size + sizeof(md);
+  return 1;
+}
+
+static int lmc_map(local_memcache_t *lmc, size_t size, lmc_error_t *e)
+{
+  if (!lmc_shm_map(lmc->shm, size, e))
+    return 0;
+  lmc->base = lmc->shm->base;
+  return 1;
+}
+
+int lmc_follow(local_memcache_t *lmc, lmc_error_t *e)
+{
+  size_t size;
+
+  if (lmc_total_shm_size(lmc->base) > lmc->shm->size &&
+      (!lmc_read_size(lmc, &size, e) || (size > lmc->shm->size && !lmc_map(lmc, size, e))))
+    return 0;
+  lmc->va_hash = ((lmc_mem_descriptor_t *)lmc->base)->va_hash;
+  return 1;
+}
+
 static int lmc_init_pool(local_memcache_t *lmc, lmc_error_t *e)
 {
   lmc_mem_descriptor_t *md = lmc->base;
 
   /* without a hashtable until it is ready, for lmc_recover() */
-  lmc_init_memory(lmc->base, lmc->size);
+  lmc_init_memory(lmc->base, lmc->shm->size);
   md->va_hash = ht_hash_create(lmc->base, e);
   return md->va_hash != 0;
 }
@@ -97,15 +145,17 @@ static int lmc_recover(local_memcache_t *lmc, lmc_error_t *e)
   lmc_log_finish(lmc->base);
   if (ht_rebuild(lmc->base, md->va_hash))
     return 1;
-  return lmc_handle_error_with_err_string("lmc_recover", "The memory pool is damaged, remove its file",
-                                          "RecoveryFailed", lmc->namespace, e);
+  return lmc_damaged(lmc, e);
 }
 
 /* The start of an operation, with the lock of the pool */
 static int lmc_begin(local_memcache_t *lmc, lmc_error_t *e)
 {
-  lmc_mem_descriptor_t *md = lmc->base;
+  lmc_mem_descriptor_t *md;
 
+  if (!lmc_follow(lmc, e))
+    return 0;
+  md = lmc->base;
   if ((md->locked || md->va_hash == 0) && !lmc_recover(lmc, e))
     return 0;
   lmc->va_hash = md->va_hash;
@@ -117,6 +167,7 @@ static int lmc_begin(local_memcache_t *lmc, lmc_error_t *e)
 static local_memcache_t *__local_memcache_create(const char *namespace, size_t size, size_t min_alloc_size,
                                                  lmc_error_t *e)
 {
+  size_t pool_size;
   local_memcache_t *lmc = calloc(1, sizeof(local_memcache_t));
   if (!lmc) {
     STD_OUT_OF_MEMORY_ERROR("local_memcache_create");
@@ -126,22 +177,17 @@ static local_memcache_t *__local_memcache_create(const char *namespace, size_t s
     STD_OUT_OF_MEMORY_ERROR("local_memcache_create");
     goto failed;
   }
-  lmc->size = size;
-  if ((lmc->shm = lmc_shm_create(lmc->namespace, lmc->size, e)) == NULL)
+  if ((lmc->shm = lmc_shm_open(lmc->namespace, e)) == NULL)
     goto failed;
-  lmc->base = lmc->shm->base;
-
   if (!lmc_lock_obtain(lmc->shm->fd, lmc->namespace, e))
     goto failed;
-  if (!is_lmc_already_initialized(lmc->base)) {
+  /* a pool keeps the size that it was made with */
+  if (!lmc_read_size(lmc, &pool_size, e) || !lmc_map(lmc, pool_size > size ? pool_size : size, e))
+    goto release_and_fail;
+  if (pool_size == 0) {
     if (!lmc_init_pool(lmc, e))
       goto release_and_fail;
     ((lmc_mem_descriptor_t *)lmc->base)->locked = 0;
-  }
-  if (lmc_get_db_version(lmc->base) > LMC_DB_VERSION) {
-    lmc_handle_error_with_err_string("local_memcache_create", "DB version is incompatible", "DBVersionNotSupported", 0,
-                                     e);
-    goto release_and_fail;
   }
   if (!lmc_begin(lmc, e))
     goto release_and_fail;
@@ -206,8 +252,9 @@ int local_memcache_get(local_memcache_t *lmc, const char *key, size_t n_key, cha
 
 const char *__local_memcache_get_by_no_lock(local_memcache_t *lmc, const char *key, size_t n_key, size_t *n_value)
 {
-  const char *r = ht_get(lmc->base, lmc->va_hash, key, n_key, n_value);
-  return r;
+  if (!lmc_follow(lmc, &lmc->error) || lmc->va_hash == 0)
+    return 0;
+  return ht_get(lmc->base, lmc->va_hash, key, n_key, n_value);
 }
 
 char *local_memcache_get_new(local_memcache_t *lmc, const char *key, size_t n_key, size_t *n_value)
@@ -300,10 +347,9 @@ int local_memcache_iterate(local_memcache_t *lmc, void *ctx, ht_iter_status_t *s
 
 int local_memcache_check_consistency(local_memcache_t *lmc, lmc_error_t *e)
 {
-  lmc_mem_descriptor_t *md = lmc->base;
   if (!lmc_lock_shm_region("local_memcache_check_consistency", lmc))
     return 0;
-  int r = ht_check_memory(lmc->base, md->va_hash);
+  int r = ht_check_memory(lmc->base, lmc->va_hash);
   if (!lmc_unlock_shm_region("local_memcache_check_consistency", lmc))
     return 0;
   return r;
