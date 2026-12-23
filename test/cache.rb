@@ -554,3 +554,37 @@ assert('Cache.new with a file that is not a whole pool') do
     c.close
   end
 end
+
+assert('Cache.new and Cache.drop with a long name') do
+  dir = PoolFiles.setup
+  PoolFiles.reset
+  begin
+    # a path of up to 1022 bytes is used as it is
+    path = "#{dir}/" + "./" * 500
+    path = path[0, 1017] + "/pool"
+    assert_equal 1022, path.size
+    c = Cache.new :filename => path, :size_mb => 1
+    c["key"] = "value"
+    d = Cache.new :filename => "#{dir}/pool", :size_mb => 1
+    assert_equal "value", d["key"]
+    d.close
+    c.close
+    assert_nil Cache.drop(:filename => path)
+    assert_false PoolFiles.remove("#{dir}/pool")
+
+    # a longer one raises, also when "./" makes it longer
+    ["#{path}l", "#{path}ll", path * 5, "p" * 1021, "p" * 1022, "p" * 5000].each do |name|
+      assert_raise(Cache::ArgError) { Cache.new :filename => name, :size_mb => 1 }
+      assert_raise(Cache::ArgError) { Cache.drop :filename => name }
+    end
+    # no file can have these names
+    ["p" * 1020, "p" * 300].each do |name|
+      assert_raise(Cache::ShmError) { Cache.new :filename => name, :size_mb => 1 }
+      assert_nil Cache.drop(:filename => name)
+    end
+    assert_raise(Cache::ShmError) { Cache.new :namespace => "p" * 5000, :size_mb => 1 }
+  ensure
+    PoolFiles.remove "#{dir}/pool"
+    PoolFiles.remove dir
+  end
+end
