@@ -36,7 +36,7 @@ class Cache
   #  help the allocator to plan better ahead.
   #
   #  If you use the :namespace parameter, the .lmc file for your namespace will
-  #  reside in /var/tmp/Cache.  This can be overriden by setting the
+  #  reside in /var/tmp/localmemcache.  This can be overriden by setting the
   #  LMC_NAMESPACES_ROOT_PATH variable in the environment.
   #
   #  When you first call .new for a previously not existing memory pool, a

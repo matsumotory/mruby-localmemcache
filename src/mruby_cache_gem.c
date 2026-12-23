@@ -466,7 +466,7 @@ static mrb_value Cache__check_consistency(mrb_state *mrb, mrb_value self)
  *  == Environment
  *
  *  If you use the :namespace parameter, the .lmc file for your namespace will
- *  reside in /var/tmp/Cache.  This can be overriden by setting the
+ *  reside in /var/tmp/localmemcache.  This can be overriden by setting the
  *  LMC_NAMESPACES_ROOT_PATH variable in the environment.
  *
  *  == Storing Ruby Objects

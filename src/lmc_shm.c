@@ -7,6 +7,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -37,15 +38,6 @@ int lmc_file_size(const char *fn)
   return st.st_size;
 }
 
-void lmc_shm_ensure_root_path()
-{
-  if (!lmc_does_file_exist(lmc_namespace_root_path())) {
-    mkdir(lmc_namespace_root_path(), 01777);
-    /* FreeBSD ignores the sticky bit passed to mkdir() for some reason... */
-    chmod(lmc_namespace_root_path(), 01777);
-  }
-}
-
 void lmc_file_path_for_namespace(char *result, const char *ns)
 {
   if (lmc_is_filename(ns)) {
@@ -72,27 +64,118 @@ int lmc_namespace_size(const char *ns)
   return lmc_file_size(fn);
 }
 
-int lmc_clean_namespace(const char *ns, lmc_error_t *e)
+/*
+ * Opens the directory path, and makes it for all users when there is none. Each
+ * user of the machine can make the default one of the namespaces first, so a
+ * symbolic link with its name is not followed.
+ */
+int lmc_shm_open_shared_directory(const char *path, lmc_error_t *e)
 {
-  lmc_shm_ensure_root_path();
-  char fn[1024];
-  lmc_file_path_for_namespace((char *)&fn, ns);
-  if (lmc_does_namespace_exist(ns)) {
-    if (!lmc_handle_error(unlink(fn) == -1, "unlink", "ShmError", fn, e)) {
-      return 0;
-    }
+  int created = mkdir(path, 01777) == 0;
+  int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  if (!lmc_handle_error(fd == -1, "open", "ShmError", (char *)path, e))
+    return -1;
+  if (created) {
+    /* mkdir() applies the umask, and FreeBSD ignores the sticky bit passed to it for some reason... */
+    fchmod(fd, 01777);
   }
-  return 1;
+  return fd;
 }
 
-void lmc_shm_ensure_namespace_file(const char *ns)
+/*
+ * Finds the file of a namespace: returns the directory and sets name for
+ * openat() and unlinkat(). LMC_NAMESPACES_ROOT_PATH is the choice of who runs
+ * the process, and its path is used as it is.
+ */
+static int lmc_shm_open_directory(char *name, const char *ns, lmc_error_t *e)
 {
-  lmc_shm_ensure_root_path();
-  char fn[1024];
-  lmc_file_path_for_namespace((char *)&fn, ns);
-  if (!lmc_does_namespace_exist(ns)) {
-    close(open(fn, O_CREAT, 0777));
+  const char *path = getenv("LMC_NAMESPACES_ROOT_PATH");
+  if (path) {
+    if (mkdir(path, 01777) == 0)
+      chmod(path, 01777);
+    lmc_file_path_for_namespace(name, ns);
+    return AT_FDCWD;
   }
+  snprintf(name, 1023, "%s.lmc", ns);
+  return lmc_shm_open_shared_directory(lmc_namespace_root_path(), e);
+}
+
+static void lmc_shm_close_directory(int dir)
+{
+  if (dir != AT_FDCWD)
+    close(dir);
+}
+
+int lmc_clean_namespace(const char *ns, lmc_error_t *e)
+{
+  char fn[1024];
+  char name[1024];
+  lmc_file_path_for_namespace((char *)&fn, ns);
+  if (lmc_is_filename(ns)) {
+    return lmc_handle_error(unlink(fn) == -1 && errno != ENOENT, "unlink", "ShmError", fn, e);
+  }
+  int dir = lmc_shm_open_directory((char *)&name, ns, e);
+  if (dir == -1)
+    return 0;
+  int r = lmc_handle_error(unlinkat(dir, name, 0) == -1 && errno != ENOENT, "unlink", "ShmError", fn, e);
+  lmc_shm_close_directory(dir);
+  return r;
+}
+
+/*
+ * Opens the file name in the directory dir, and makes it when there is none.
+ * Only the user of the process can open the new file, as with the semaphores of
+ * the pool.
+ */
+static int lmc_shm_open_or_create(int dir, const char *name, int open_flags, int create_flags)
+{
+  int fd, i;
+  for (i = 0; i < 10; i++) {
+    fd = openat(dir, name, O_RDWR | open_flags);
+    if (fd != -1 || errno != ENOENT)
+      break;
+    fd = openat(dir, name, O_RDWR | O_CREAT | create_flags, 0600);
+    /* with O_EXCL, another process can make it in between */
+    if (fd != -1 || errno != EEXIST)
+      break;
+  }
+  return fd;
+}
+
+/*
+ * Opens the file of a namespace. Other users can make files in the directory,
+ * and the pool relies on the offsets in its file. So the file has to be one
+ * that this user or root has made there: not a symbolic link, not another name
+ * of a file from elsewhere, and not a file of another user.
+ */
+static int lmc_shm_open_namespace(const char *ns, char *fn, lmc_error_t *e)
+{
+  char name[1024];
+  struct stat st;
+  int fd;
+  int dir = lmc_shm_open_directory((char *)&name, ns, e);
+  if (dir == -1)
+    return -1;
+  fd = lmc_shm_open_or_create(dir, name, O_NOFOLLOW | O_NONBLOCK, O_EXCL);
+  if (!lmc_handle_error(fd == -1, "open", "ShmError", fn, e)) {
+    lmc_shm_close_directory(dir);
+    return -1;
+  }
+  lmc_shm_close_directory(dir);
+  if (!lmc_handle_error(fstat(fd, &st) == -1, "fstat", "ShmError", fn, e))
+    goto failed;
+  if (!S_ISREG(st.st_mode) || st.st_nlink > 1 || (st.st_uid != geteuid() && st.st_uid != 0)) {
+    lmc_handle_error_with_err_string("open", "Not a file that this user or root has made", "ShmError", fn, e);
+    goto failed;
+  }
+  /* other users could open the files that earlier versions made */
+  if (st.st_uid == geteuid() && (st.st_mode & 077) != 0)
+    fchmod(fd, 0600);
+  return fd;
+
+failed:
+  close(fd);
+  return -1;
 }
 
 lmc_shm_t *lmc_shm_create(const char *namespace, size_t size, lmc_error_t *e)
@@ -105,11 +188,16 @@ lmc_shm_t *lmc_shm_create(const char *namespace, size_t size, lmc_error_t *e)
   snprintf((char *)&mc->namespace, 1023, "%s", namespace);
   mc->size = size;
 
-  lmc_shm_ensure_namespace_file(mc->namespace);
   char fn[1024];
   lmc_file_path_for_namespace((char *)&fn, mc->namespace);
-  if (!lmc_handle_error((mc->fd = open(fn, O_RDWR, (mode_t)0777)) == -1, "open", "ShmError", fn, e))
+  if (lmc_is_filename(mc->namespace)) {
+    /* the file that the program names, wherever it is */
+    mc->fd = lmc_shm_open_or_create(AT_FDCWD, fn, 0, 0);
+    if (!lmc_handle_error(mc->fd == -1, "open", "ShmError", fn, e))
+      goto open_failed;
+  } else if ((mc->fd = lmc_shm_open_namespace(mc->namespace, fn, e)) == -1) {
     goto open_failed;
+  }
   if (!lmc_handle_error(lseek(mc->fd, mc->size - 1, SEEK_SET) == -1, "lseek", "ShmError", fn, e))
     goto failed;
   if (!lmc_handle_error(write(mc->fd, "", 1) != 1, "write", "ShmError", fn, e))

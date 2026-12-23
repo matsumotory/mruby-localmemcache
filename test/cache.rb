@@ -253,7 +253,7 @@ assert('Cache.new :namespace opens only a file of its own') do
 
     assert_equal text, PoolFiles.read("#{dir}/other")
 
-    # the pool can be made after that, and the link of a file name is followed
+    # the pool can be made after that, and the link of a file that the script names is followed
     c = Cache.new :namespace => "pool", :size_mb => 1
     c["key"] = "value"
     PoolFiles.symlink "#{dir}/pool.lmc", "#{dir}/link"
@@ -261,8 +261,34 @@ assert('Cache.new :namespace opens only a file of its own') do
     assert_equal "value", d["key"]
     d.close
     c.close
+    PoolFiles.remove "#{dir}/pool.lmc"
+    d = Cache.new :filename => "#{dir}/link", :size_mb => 1
+    assert_nil d["key"]
+    d.close
   ensure
     PoolFiles.reset
     ["pool.lmc", "link", "other", ""].each { |name| PoolFiles.remove "#{dir}/#{name}" }
+  end
+end
+
+assert('the directory of the namespaces') do
+  dir = PoolFiles.setup
+  PoolFiles.reset
+  begin
+    old = PoolFiles.umask 0022
+    begin
+      assert_true PoolFiles.shared_directory?("#{dir}/new")
+    ensure
+      PoolFiles.umask old
+    end
+    assert_equal 01777, PoolFiles.mode("#{dir}/new")
+    assert_true PoolFiles.shared_directory?("#{dir}/new")
+
+    PoolFiles.symlink "#{dir}/new", "#{dir}/link"
+    assert_false PoolFiles.shared_directory?("#{dir}/link")
+    PoolFiles.write "#{dir}/file", "", 0600
+    assert_false PoolFiles.shared_directory?("#{dir}/file")
+  ensure
+    ["new", "link", "file", ""].each { |name| PoolFiles.remove "#{dir}/#{name}" }
   end
 end

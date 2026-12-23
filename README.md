@@ -76,6 +76,28 @@ $cache_y.close
 Cache.drop :filename =>"./foo.lmc"
 ```
 
+## The files of a pool
+
+The pool of `:namespace=>"foo"` is in the file `foo.lmc` of
+`/var/tmp/localmemcache`, or of the directory that the environment variable
+`LMC_NAMESPACES_ROOT_PATH` names. `:filename` names the file itself.
+
+`Cache.new` makes a new file with the mode 0600, so that only the user of the
+process, and root, can open the pool; its semaphores have the same mode. A
+process shares a pool with its child processes, and with other processes of the
+same user.
+
+All users of the machine can make files in `/var/tmp/localmemcache`. With
+`:namespace`, `Cache.new` raises `Cache::ShmError` when the file is a symbolic
+link, has more than one name, or is a file of another user who is not root, and
+when `/var/tmp/localmemcache` itself is a symbolic link. Remove the file, or the
+link, after a look at where it comes from. On a machine with other users, set
+`LMC_NAMESPACES_ROOT_PATH` to a directory that only the user of the process can
+write to: other users can still take a name in the shared directory first.
+
+`Cache.new` opens the file of `:filename` as it is, whoever owns it, and
+follows symbolic links to it.
+
 ## Contributing
 
 Feel free to open tickets or send pull requests with improvements.

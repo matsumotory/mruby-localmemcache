@@ -172,6 +172,10 @@ failed:
   lmc_lock_release("local_memcache_create", lmc->lock, e);
 #endif
   *ok = 0;
+  if (lmc->shm)
+    lmc_shm_destroy(lmc->shm, 0);
+  lmc_lock_free(lmc->lock);
+  free(lmc->namespace);
   free(lmc);
   return NULL;
 }

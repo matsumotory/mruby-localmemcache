@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "../src/lmc_shm.h"
 
 static mrb_value pool_files_check(mrb_state *mrb, int ret, const char *what)
 {
@@ -131,6 +132,21 @@ static mrb_value pool_files_umask(mrb_state *mrb, mrb_value self)
   return mrb_fixnum_value(umask(mask));
 }
 
+/* Whether the pool takes path as the default directory of the namespaces, which it makes when there is none */
+static mrb_value pool_files_shared_directory_p(mrb_state *mrb, mrb_value self)
+{
+  const char *path;
+  int fd;
+  lmc_error_t e;
+
+  mrb_get_args(mrb, "z", &path);
+  fd = lmc_shm_open_shared_directory(path, &e);
+  if (fd != -1) {
+    close(fd);
+  }
+  return mrb_bool_value(fd != -1);
+}
+
 static mrb_value pool_files_root_p(mrb_state *mrb, mrb_value self)
 {
   return mrb_bool_value(geteuid() == 0);
@@ -151,5 +167,6 @@ void mrb_mruby_cache_gem_test(mrb_state *mrb)
   mrb_define_module_function(mrb, m, "chown", pool_files_chown, MRB_ARGS_REQ(2));
   mrb_define_module_function(mrb, m, "mode", pool_files_mode, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, m, "umask", pool_files_umask, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, m, "shared_directory?", pool_files_shared_directory_p, MRB_ARGS_REQ(1));
   mrb_define_module_function(mrb, m, "root?", pool_files_root_p, MRB_ARGS_NONE());
 }
