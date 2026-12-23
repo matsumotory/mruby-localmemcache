@@ -30,20 +30,6 @@ const char *lmc_namespace_root_path()
   return "/var/tmp/localmemcache";
 }
 
-int lmc_does_file_exist(const char *fn)
-{
-  struct stat st;
-  return stat(fn, &st) != -1;
-}
-
-int lmc_file_size(const char *fn)
-{
-  struct stat st;
-  if (stat(fn, &st) == -1)
-    return 0;
-  return st.st_size;
-}
-
 void lmc_file_path_for_namespace(char *result, const char *ns)
 {
   if (lmc_is_filename(ns)) {
@@ -51,23 +37,6 @@ void lmc_file_path_for_namespace(char *result, const char *ns)
   } else {
     snprintf(result, 1023, "%s/%s.lmc", lmc_namespace_root_path(), ns);
   }
-}
-
-int lmc_does_namespace_exist(const char *ns)
-{
-  char fn[1024];
-  lmc_file_path_for_namespace((char *)&fn, ns);
-  return lmc_does_file_exist(fn);
-}
-
-int lmc_namespace_size(const char *ns)
-{
-  char fn[1024];
-  lmc_file_path_for_namespace((char *)&fn, ns);
-  if (!lmc_does_file_exist(fn)) {
-    return 0;
-  }
-  return lmc_file_size(fn);
 }
 
 /*

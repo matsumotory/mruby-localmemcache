@@ -35,7 +35,5 @@ void lmc_shm_use(lmc_shm_t *mc);
 int lmc_shm_reserve(size_t offset, size_t size);
 int lmc_shm_destroy(lmc_shm_t *mc, lmc_error_t *e);
 int lmc_shm_open_shared_directory(const char *path, lmc_error_t *e);
-int lmc_does_namespace_exist(const char *ns);
-int lmc_namespace_size(const char *ns);
 int lmc_clean_namespace(const char *ns, lmc_error_t *e);
 #endif
