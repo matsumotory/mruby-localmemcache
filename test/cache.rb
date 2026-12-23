@@ -93,3 +93,37 @@ assert('Cache#close') do
   end
   Cache.drop :namespace => "close_test"
 end
+
+# The names of each group have the same hash, so their entries share a bucket.
+SAME_BUCKET = [["Aa", "BB"], ["AaAa", "AaBB", "BBAa", "BBBB"]]
+
+assert('Cache#delete leaves the other keys') do
+  Cache.drop :namespace => "delete_test"
+  c = Cache.new :namespace => "delete_test", :size_mb => 1
+  c["other"] = "value of other"
+  free = c.shm_status[:free_bytes]
+
+  SAME_BUCKET.each do |names|
+    names.size.times do |first|
+      # delete them one by one, from each of them on
+      order = names[first..-1] + names[0, first]
+      names.each { |name| c[name] = "value of #{name}" }
+      assert_equal 1 + names.size, c.size
+
+      order.each_with_index do |name, i|
+        assert_true c.delete(name)
+        assert_false c.delete(name)
+        assert_nil c[name]
+        order[(i + 1)..-1].each { |rest| assert_equal "value of #{rest}", c[rest] }
+        assert_equal "value of other", c["other"]
+        assert_equal names.size - i, c.size
+      end
+      # the memory of all of them is free again
+      assert_equal free, c.shm_status[:free_bytes]
+      assert_true c.check_consistency
+    end
+  end
+
+  c.close
+  Cache.drop :namespace => "delete_test"
+end
