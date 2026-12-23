@@ -68,12 +68,20 @@ int lmc_namespace_size(const char *ns)
 /*
  * Opens the directory path, and makes it for all users when there is none. Each
  * user of the machine can make the default one of the namespaces first, so a
- * symbolic link with its name is not followed.
+ * symbolic link with its name is followed only when root or this user has made
+ * it, for example to use another disk.
  */
 int lmc_shm_open_shared_directory(const char *path, lmc_error_t *e)
 {
+  struct stat st;
   int created = mkdir(path, 01777) == 0;
   int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  int err = errno;
+  if (fd == -1 && lstat(path, &st) == 0 && S_ISLNK(st.st_mode) && (st.st_uid == 0 || st.st_uid == geteuid())) {
+    fd = open(path, O_RDONLY | O_DIRECTORY);
+    err = errno;
+  }
+  errno = err;
   if (!lmc_handle_error(fd == -1, "open", "ShmError", (char *)path, e))
     return -1;
   if (created) {

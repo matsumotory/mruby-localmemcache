@@ -89,8 +89,8 @@ processes, and with other processes of the same user.
 All users of the machine can make files in `/var/tmp/localmemcache`. With
 `:namespace`, `Cache.new` raises `Cache::ShmError` when the file is a symbolic
 link, has more than one name, or is a file of another user who is not root, and
-when `/var/tmp/localmemcache` itself is a symbolic link. Remove the file, or the
-link, after a look at where it comes from. On a machine with other users, set
+when `/var/tmp/localmemcache` itself is a symbolic link of such a user. Remove
+the file, or the link, after a look at where it comes from. On a machine with other users, set
 `LMC_NAMESPACES_ROOT_PATH` to a directory that only the user of the process can
 write to: other users can still take a name in the shared directory first.
 
