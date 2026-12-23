@@ -17,9 +17,15 @@
 #define DONE mrb_gc_arena_restore(mrb, 0)
 
 /* :nodoc: */
-static size_t size_t_value(mrb_value i)
+static size_t size_t_value(mrb_state *mrb, mrb_value i)
 {
-  return mrb_nil_p(i) ? 0 : (size_t)mrb_fixnum(i);
+  if (mrb_nil_p(i)) {
+    return 0;
+  }
+  if (!mrb_fixnum_p(i)) {
+    mrb_raise(mrb, E_TYPE_ERROR, "expected an Integer");
+  }
+  return (size_t)mrb_fixnum(i);
 }
 /* :nodoc: */
 static double double_value(mrb_state *mrb, mrb_value i)
@@ -37,10 +43,15 @@ static char *rstring_ptr(mrb_value s)
 */
 
 /* :nodoc: */
-static char *rstring_ptr_null(mrb_value s)
+static char *rstring_ptr_null(mrb_state *mrb, mrb_value s)
 {
-  char *r = mrb_nil_p(s) ? NULL : RSTRING_PTR(s);
-  return r ? r : NULL;
+  if (mrb_nil_p(s)) {
+    return NULL;
+  }
+  if (!mrb_string_p(s)) {
+    mrb_raise(mrb, E_TYPE_ERROR, "expected a String");
+  }
+  return RSTRING_PTR(s);
 }
 
 /* :nodoc: */
@@ -153,18 +164,18 @@ static mrb_value Cache_init(mrb_state *mrb, mrb_value self)
   lmc_error_t e;
   rb_lmc_handle_t *h;
 
-  local_memcache_t *l = local_memcache_create(rstring_ptr_null(mrb_hash_get(mrb, o, lmc_rb_sym_namespace(mrb))),
-                                              rstring_ptr_null(mrb_hash_get(mrb, o, lmc_rb_sym_filename(mrb))),
-                                              double_value(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_size_mb(mrb))),
-                                              size_t_value(mrb_hash_get(mrb, o, lmc_rb_sym_min_alloc_size(mrb))), &e);
+  // size_mb first, because to_f can run Ruby code
+  double size_mb = double_value(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_size_mb(mrb)));
+  size_t min_alloc_size = size_t_value(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_min_alloc_size(mrb)));
+  local_memcache_t *l =
+      local_memcache_create(rstring_ptr_null(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_namespace(mrb))),
+                            rstring_ptr_null(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_filename(mrb))), size_mb,
+                            min_alloc_size, &e);
 
   if (!l)
     rb_lmc_raise_exception(mrb, &e);
 
-  h = (rb_lmc_handle_t *)DATA_PTR(self);
-  if (h) {
-    mrb_free(mrb, h);
-  }
+  rb_lmc_cache_destructor(mrb, DATA_PTR(self));
   DATA_TYPE(self) = &lmc_cache_type;
   DATA_PTR(self) = NULL;
 
@@ -217,8 +228,8 @@ static mrb_value Cache__drop(mrb_state *mrb, mrb_value self)
   mrb_get_args(mrb, "o", &o);
   lmc_check_dict(mrb, o);
   lmc_error_t e;
-  if (!local_memcache_drop_namespace(rstring_ptr_null(mrb_hash_get(mrb, o, lmc_rb_sym_namespace(mrb))),
-                                     rstring_ptr_null(mrb_hash_get(mrb, o, lmc_rb_sym_filename(mrb))),
+  if (!local_memcache_drop_namespace(rstring_ptr_null(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_namespace(mrb))),
+                                     rstring_ptr_null(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_filename(mrb))),
                                      bool_value(mrb_hash_get(mrb, o, lmc_rb_sym_force(mrb))), &e)) {
     rb_lmc_raise_exception(mrb, &e);
   }
