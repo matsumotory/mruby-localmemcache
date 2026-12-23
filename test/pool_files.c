@@ -136,7 +136,7 @@ static mrb_value pool_files_chown(mrb_state *mrb, mrb_value self)
   mrb_int uid;
 
   mrb_get_args(mrb, "zi", &path, &uid);
-  return pool_files_check(mrb, chown(path, uid, -1), path);
+  return pool_files_check(mrb, lchown(path, uid, -1), path);
 }
 
 static mrb_value pool_files_mode(mrb_state *mrb, mrb_value self)

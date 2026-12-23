@@ -284,8 +284,13 @@ assert('the directory of the namespaces') do
     assert_equal 01777, PoolFiles.mode("#{dir}/new")
     assert_true PoolFiles.shared_directory?("#{dir}/new")
 
+    # a link of root or of this user is their choice, and one of another user is not used
     PoolFiles.symlink "#{dir}/new", "#{dir}/link"
-    assert_false PoolFiles.shared_directory?("#{dir}/link")
+    assert_true PoolFiles.shared_directory?("#{dir}/link")
+    if PoolFiles.root?
+      PoolFiles.chown "#{dir}/link", 12345
+      assert_false PoolFiles.shared_directory?("#{dir}/link")
+    end
     PoolFiles.write "#{dir}/file", "", 0600
     assert_false PoolFiles.shared_directory?("#{dir}/file")
   ensure
