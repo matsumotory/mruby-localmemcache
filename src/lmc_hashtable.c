@@ -174,7 +174,7 @@ int ht_delete(void *base, va_ht_hash_t va_ht, const char *key, size_t n_key)
     if (p) {
       p->va_next = hr->va_next;
     } else {
-      ht->va_buckets[k] = 0;
+      ht->va_buckets[k] = hr->va_next;
     }
     lmc_free(base, hr->va_key);
     lmc_free(base, hr->va_value);
