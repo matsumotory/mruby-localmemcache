@@ -460,3 +460,97 @@ assert('Cache after processes that ended anywhere in an operation') do
     c.close
   end
 end
+
+assert('Cache.new with a :size_mb other than that of the pool') do
+  with_pools("size") do
+    c = Cache.new :namespace => "size", :size_mb => 4
+    c["key"] = "value"
+    total = c.shm_status[:total_bytes]
+
+    [1, 2, 4, 8].each do |size|
+      d = Cache.new :namespace => "size", :size_mb => size
+      assert_equal "value", d["key"]
+      assert_equal 1, d.size
+      assert_equal "value", d.get_by_no_lock("key")
+      # it uses all of the pool, which has the size that it was made with
+      assert_equal total, d.shm_status[:total_bytes]
+      12.times { |i| d["key#{i}"] = "#{i}" * 200000 }
+      12.times { |i| assert_equal "#{i}" * 200000, c["key#{i}"] }
+      assert_raise(Cache::MemoryPoolFull) { 12.times { |i| d["other#{i}"] = "v" * 200000 } }
+      d.clear
+      d["key"] = "value"
+      assert_equal "value", c["key"]
+      assert_true c.check_consistency
+      d.close
+    end
+    c.close
+
+    # as after the next start of nginx
+    child = pool_child do
+      d = Cache.new :namespace => "size", :size_mb => 1
+      [d["key"], (d["key"] = "value2"), d.delete("key"), d.size]
+    end
+    assert_equal '["value", "value2", true, 0]', PoolFiles.result(child)
+  end
+end
+
+assert('Cache#clear with a larger :size_mb than that of the pool') do
+  with_pools("grow") do
+    c = Cache.new :namespace => "grow", :size_mb => 1
+    d = Cache.new :namespace => "grow", :size_mb => 3
+    e = Cache.new :namespace => "grow", :size_mb => 1
+    c["key"] = "value"
+    d.clear
+    assert_equal 3 * 1024 * 1024, d.shm_status[:total_bytes]
+    8.times { |i| d["key#{i}"] = "#{i}" * 200000 }
+
+    # the handles from before go on with the larger pool
+    assert_equal 8, c.size
+    assert_equal "0" * 200000, e.get_by_no_lock("key0")
+    8.times { |i| assert_equal "#{i}" * 200000, c["key#{i}"] }
+    c["key"] = "value"
+    assert_equal "value", e["key"]
+    c.clear
+    assert_equal 3 * 1024 * 1024, e.shm_status[:total_bytes]
+    assert_equal 0, d.size
+    [c, d, e].each { |cache| cache.close }
+  end
+end
+
+assert('Cache.new with a file that is not a whole pool') do
+  with_pools("damaged") do |dir|
+    path = "#{dir}/damaged.lmc"
+    make = lambda do
+      Cache.drop :namespace => "damaged"
+      c = Cache.new :namespace => "damaged", :size_mb => 1
+      c["key"] = "value"
+      c.close
+    end
+    open_it = lambda { Cache.new :namespace => "damaged", :size_mb => 1 }
+
+    # an empty file, and one that ends in the header, have no pool yet
+    [0, 20].each do |size|
+      make.call
+      PoolFiles.patch path, size
+      c = open_it.call
+      assert_nil c["key"]
+      c.close
+    end
+
+    make.call
+    PoolFiles.patch path, 600000
+    assert_raise(Cache::RecoveryFailed) { open_it.call }
+
+    # the size of the pool and the place of its hashtable, which are out of it
+    [[16, "\xff" * 8], [16, "\x01" + "\0" * 7], [32, "\xff" * 8], [32, "\x08" + "\0" * 7], [32, "\0\0\x0f\0\0\0\0\0"]].each do |offset, data|
+      make.call
+      PoolFiles.patch path, offset, data
+      assert_raise(Cache::RecoveryFailed) { open_it.call }
+    end
+
+    make.call
+    c = open_it.call
+    assert_equal "value", c["key"]
+    c.close
+  end
+end

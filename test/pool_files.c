@@ -79,6 +79,25 @@ static mrb_value pool_files_read(mrb_state *mrb, mrb_value self)
   return mrb_str_new(mrb, data, len);
 }
 
+/* Writes data over the bytes at offset; without data, the file ends there */
+static mrb_value pool_files_patch(mrb_state *mrb, mrb_value self)
+{
+  const char *path;
+  char *data = NULL;
+  mrb_int offset, len = 0;
+  int fd;
+
+  mrb_get_args(mrb, "zi|s", &path, &offset, &data, &len);
+  fd = open(path, O_WRONLY);
+  pool_files_check(mrb, fd, path);
+  if (data)
+    pool_files_check(mrb, pwrite(fd, data, len, offset) == len ? 0 : -1, path);
+  else
+    pool_files_check(mrb, ftruncate(fd, offset), path);
+  close(fd);
+  return mrb_nil_value();
+}
+
 static mrb_value pool_files_symlink(mrb_state *mrb, mrb_value self)
 {
   const char *target, *path;
@@ -317,6 +336,7 @@ void mrb_mruby_cache_gem_test(mrb_state *mrb)
   mrb_define_module_function(mrb, m, "reset", pool_files_reset, MRB_ARGS_NONE());
   mrb_define_module_function(mrb, m, "write", pool_files_write, MRB_ARGS_REQ(3));
   mrb_define_module_function(mrb, m, "read", pool_files_read, MRB_ARGS_REQ(1));
+  mrb_define_module_function(mrb, m, "patch", pool_files_patch, MRB_ARGS_ARG(2, 1));
   mrb_define_module_function(mrb, m, "symlink", pool_files_symlink, MRB_ARGS_REQ(2));
   mrb_define_module_function(mrb, m, "link", pool_files_link, MRB_ARGS_REQ(2));
   mrb_define_module_function(mrb, m, "mkdir", pool_files_mkdir, MRB_ARGS_REQ(1));
