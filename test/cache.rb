@@ -127,3 +127,51 @@ assert('Cache#delete leaves the other keys') do
   c.close
   Cache.drop :namespace => "delete_test"
 end
+
+assert('Cache#set in a pool that is full') do
+  Cache.drop :namespace => "full_test"
+  c = Cache.new :namespace => "full_test", :size_mb => 1
+  c["count"] = "100"
+  added = 0
+  # big values first, and then small ones in what is left
+  ["v" * 4000, "v" * 100, "v"].each do |value|
+    begin
+      loop do
+        c["key#{added}"] = value
+        added += 1
+      end
+    rescue Cache::MemoryPoolFull
+    end
+  end
+  size = c.size
+  free = c.shm_status[:free_bytes]
+  assert_equal added + 1, size
+
+  10.times do
+    # an update that has no room leaves the value that the key has
+    assert_raise(Cache::MemoryPoolFull) { c["count"] = "1" * 4000 }
+    assert_equal "100", c["count"]
+    # a new key that has no room leaves nothing, whether the value or the key is too long
+    assert_raise(Cache::MemoryPoolFull) { c["new"] = "1" * 4000 }
+    assert_raise(Cache::MemoryPoolFull) { c["new" * 2000] = "" }
+    assert_nil c["new"]
+  end
+  assert_equal size, c.size
+  assert_equal free, c.shm_status[:free_bytes]
+
+  # room for a value, and not for its long key
+  assert_true c.delete("key0")
+  free = c.shm_status[:free_bytes]
+  10.times do
+    assert_raise(Cache::MemoryPoolFull) { c["new" * 2000] = "v" * 1000 }
+  end
+  assert_equal free, c.shm_status[:free_bytes]
+  ["101", "102", "2" * 1000, "103"].each do |count|
+    c["count"] = count
+    assert_equal count, c["count"]
+  end
+  assert_true c.check_consistency
+
+  c.close
+  Cache.drop :namespace => "full_test"
+end
