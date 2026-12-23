@@ -186,3 +186,83 @@ assert('Cache.new and Cache.drop with a name that is not a String') do
   assert_raise(TypeError) { Cache.new :namespace => "type_test", :size_mb => 1, :min_alloc_size => "1" }
   assert_raise(Cache::ArgError) { Cache.new :size_mb => 1 }
 end
+
+assert('Cache.new makes a file that only its user can open') do
+  dir = PoolFiles.setup
+  begin
+    # nginx, for example, sets the umask to 0 when it becomes a daemon
+    [0022, 0].each do |mask|
+      old = PoolFiles.umask mask
+      begin
+        Cache.new(:namespace => "mode", :size_mb => 1).close
+        assert_equal 0600, PoolFiles.mode("#{dir}/mode.lmc")
+        Cache.new(:filename => "#{dir}/file", :size_mb => 1).close
+        assert_equal 0600, PoolFiles.mode("#{dir}/file")
+      ensure
+        PoolFiles.umask old
+      end
+      Cache.drop :namespace => "mode"
+      Cache.drop :filename => "#{dir}/file"
+    end
+
+    # a file of the version before, which all users could write to
+    PoolFiles.write "#{dir}/mode.lmc", "", 0777
+    Cache.new(:namespace => "mode", :size_mb => 1).close
+    assert_equal 0600, PoolFiles.mode("#{dir}/mode.lmc")
+    # the mode of a file that the script names is the choice of its owner
+    PoolFiles.write "#{dir}/file", "", 0660
+    Cache.new(:filename => "#{dir}/file", :size_mb => 1).close
+    assert_equal 0660, PoolFiles.mode("#{dir}/file")
+  ensure
+    PoolFiles.reset
+    ["mode.lmc", "file", ""].each { |name| PoolFiles.remove "#{dir}/#{name}" }
+  end
+end
+
+assert('Cache.new :namespace opens only a file of its own') do
+  dir = PoolFiles.setup
+  text = "the text of another file\n"
+  begin
+    PoolFiles.write "#{dir}/other", text, 0600
+
+    PoolFiles.symlink "#{dir}/other", "#{dir}/pool.lmc"
+    assert_raise(Cache::ShmError) { Cache.new :namespace => "pool", :size_mb => 1 }
+    PoolFiles.remove "#{dir}/pool.lmc"
+
+    PoolFiles.symlink "#{dir}/none", "#{dir}/pool.lmc"
+    assert_raise(Cache::ShmError) { Cache.new :namespace => "pool", :size_mb => 1 }
+    assert_false PoolFiles.remove("#{dir}/none")
+    PoolFiles.remove "#{dir}/pool.lmc"
+
+    PoolFiles.link "#{dir}/other", "#{dir}/pool.lmc"
+    assert_raise(Cache::ShmError) { Cache.new :namespace => "pool", :size_mb => 1 }
+    PoolFiles.remove "#{dir}/pool.lmc"
+
+    PoolFiles.mkdir "#{dir}/pool.lmc"
+    assert_raise(Cache::ShmError) { Cache.new :namespace => "pool", :size_mb => 1 }
+    PoolFiles.remove "#{dir}/pool.lmc"
+
+    if PoolFiles.root?
+      Cache.new(:namespace => "pool", :size_mb => 1).close
+      PoolFiles.chown "#{dir}/pool.lmc", 12345
+      assert_raise(Cache::ShmError) { Cache.new :namespace => "pool", :size_mb => 1 }
+      PoolFiles.chown "#{dir}/pool.lmc", 0
+      Cache.new(:namespace => "pool", :size_mb => 1).close
+      Cache.drop :namespace => "pool"
+    end
+
+    assert_equal text, PoolFiles.read("#{dir}/other")
+
+    # the pool can be made after that, and the link of a file name is followed
+    c = Cache.new :namespace => "pool", :size_mb => 1
+    c["key"] = "value"
+    PoolFiles.symlink "#{dir}/pool.lmc", "#{dir}/link"
+    d = Cache.new :filename => "#{dir}/link", :size_mb => 1
+    assert_equal "value", d["key"]
+    d.close
+    c.close
+  ensure
+    PoolFiles.reset
+    ["pool.lmc", "link", "other", ""].each { |name| PoolFiles.remove "#{dir}/#{name}" }
+  end
+end
