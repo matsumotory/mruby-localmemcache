@@ -115,9 +115,11 @@ int ht_set(void *base, va_ht_hash_t va_ht, const char *key, size_t n_key, const 
 {
   ht_hash_t *ht = base + va_ht;
   ht_hash_entry_t *hr = ht_lookup(base, va_ht, key, n_key);
+  lmc_log_ht_set *l;
+  size_t va_key, va_value;
   unsigned v;
   if (hr->va_key == 0) {
-    lmc_log_ht_set *l = (lmc_log_ht_set *)lmc_log_op(base, LMC_OP_HT_SET);
+    l = (lmc_log_ht_set *)lmc_log_op(base, LMC_OP_HT_SET);
     if ((l->va_value = lmc_ht_strdup(base, value, n_value)) == 0 ||
         (l->va_key = lmc_ht_strdup(base, key, n_key)) == 0) {
       LMC_MEMORY_POOL_FULL("ht_set");
@@ -140,18 +142,25 @@ int ht_set(void *base, va_ht_hash_t va_ht, const char *key, size_t n_key, const 
     lmc_log_finish(base);
   } else {
     LMC_TEST_CRASH
-    size_t va = hr->va_value;
-    if ((hr->va_value = lmc_ht_strdup(base, value, n_value)) == 0) {
+    // the entry keeps its value when the pool has no room for the new one
+    size_t va_new = lmc_ht_strdup(base, value, n_value);
+    if (va_new == 0) {
       LMC_MEMORY_POOL_FULL("ht_set");
-      goto failed_no_log;
+      return 0;
     }
-    lmc_free(base, va);
+    size_t va_old = hr->va_value;
+    hr->va_value = va_new;
+    lmc_free(base, va_old);
   }
   return 1;
 
 failed:
+  // finish the log before the memory is free, because a recovery from a crash reads the key and the value of the log
+  va_key = l->va_key;
+  va_value = l->va_value;
   lmc_log_finish(base);
-failed_no_log:
+  lmc_free(base, va_key);
+  lmc_free(base, va_value);
   return 0;
 }
 
