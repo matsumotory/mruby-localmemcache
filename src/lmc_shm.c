@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 
 #include "lmc_common.h"
+#include "lmc_lock.h"
 #include "lmc_shm.h"
 
 const char *lmc_namespace_root_path()
@@ -124,8 +125,7 @@ int lmc_clean_namespace(const char *ns, lmc_error_t *e)
 
 /*
  * Opens the file name in the directory dir, and makes it when there is none.
- * Only the user of the process can open the new file, as with the semaphores of
- * the pool.
+ * Only the user of the process can open the new file.
  */
 static int lmc_shm_open_or_create(int dir, const char *name, int open_flags, int create_flags)
 {
@@ -217,7 +217,7 @@ open_failed:
 int lmc_shm_destroy(lmc_shm_t *mc, lmc_error_t *e)
 {
   int r = lmc_handle_error(munmap(mc->base, mc->size) == -1, "munmap", "ShmError", 0, e);
-  close(mc->fd);
+  lmc_lock_close(mc->fd);
   free(mc);
   return r;
 }

@@ -27,6 +27,7 @@ size_t lmc_ht_strdup(void *base, const char *s, size_t l)
   *(size_t *)p = l;
   p += sizeof(size_t);
   memcpy(p, s, l + 1);
+  LMC_IN_ORDER;
   return va_s;
 }
 
@@ -95,21 +96,6 @@ const char *ht_get(void *base, va_ht_hash_t va_ht, const char *key, size_t n_key
   return lmc_string_data(r);
 }
 
-int ht_redo(void *base, va_ht_hash_t va_ht, lmc_log_descriptor_t *l, lmc_error_t *e)
-{
-  if (l->op_id == LMC_OP_HT_SET) {
-    lmc_log_ht_set *l_set = (lmc_log_ht_set *)l;
-    if (l_set->va_key == 0 || l_set->va_value == 0) {
-      return 1;
-    }
-    char *k = base + l_set->va_key;
-    char *v = base + l_set->va_value;
-    ht_set(base, va_ht, lmc_string_data(k), lmc_string_len(k), lmc_string_data(v), lmc_string_len(v), e);
-    return 1;
-  }
-  return 0;
-}
-
 int ht_set(void *base, va_ht_hash_t va_ht, const char *key, size_t n_key, const char *value, size_t n_value,
            lmc_error_t *e)
 {
@@ -136,8 +122,10 @@ int ht_set(void *base, va_ht_hash_t va_ht, const char *key, size_t n_key, const 
     v = ht_hash_key(key, n_key);
     LMC_TEST_CRASH
     hr->va_next = ht->va_buckets[v];
-    ht->va_buckets[v] = va;
     hr->va_value = l->va_value;
+    LMC_IN_ORDER;
+    ht->va_buckets[v] = va;
+    LMC_IN_ORDER;
     ht->size += 1;
     lmc_log_finish(base);
   } else {
@@ -150,15 +138,16 @@ int ht_set(void *base, va_ht_hash_t va_ht, const char *key, size_t n_key, const 
     }
     size_t va_old = hr->va_value;
     hr->va_value = va_new;
+    LMC_IN_ORDER;
     lmc_free(base, va_old);
   }
   return 1;
 
 failed:
-  // finish the log before the memory is free, because a recovery from a crash reads the key and the value of the log
   va_key = l->va_key;
   va_value = l->va_value;
   lmc_log_finish(base);
+  LMC_IN_ORDER;
   lmc_free(base, va_key);
   lmc_free(base, va_value);
   return 0;
@@ -185,6 +174,7 @@ int ht_delete(void *base, va_ht_hash_t va_ht, const char *key, size_t n_key)
     } else {
       ht->va_buckets[k] = hr->va_next;
     }
+    LMC_IN_ORDER;
     lmc_free(base, hr->va_key);
     lmc_free(base, hr->va_value);
     lmc_free(base, va_hr);
@@ -298,6 +288,50 @@ int ht_check_memory(void *base, va_ht_hash_t va_ht)
     continue;
   }
   lmc_um_find_leaks(base, bf);
+  free(bf);
+  return 1;
+failed:
+  free(bf);
+  return 0;
+}
+
+/* Marks the memory at va in the bitmap bf: false when it is not that of one string or entry */
+static int ht_mark_used(void *base, char *bf, size_t va)
+{
+  return va >= sizeof(lmc_mem_descriptor_t) + sizeof(size_t) && lmc_is_va_valid(base, va) &&
+         lmc_um_mark_allocated(base, bf, va);
+}
+
+/*
+ * Makes the list of the free memory again, which can be half changed after a
+ * process that ended: what the hashtable does not use is free. Counts the
+ * entries as well.
+ */
+int ht_rebuild(void *base, va_ht_hash_t va_ht)
+{
+  lmc_mem_descriptor_t *md = base;
+  ht_hash_t *ht = base + va_ht;
+  ht_hash_entry_t *hr;
+  va_ht_hash_entry_t va_hr;
+  size_t k, size = 0;
+  char *bf = lmc_um_new_bitmap(base);
+  if (!bf)
+    return 0;
+  if (!ht_mark_used(base, bf, va_ht))
+    goto failed;
+  for (k = 0; k < LMC_HT_BUCKETS; k++) {
+    for (va_hr = ht->va_buckets[k]; va_hr != 0; va_hr = hr->va_next) {
+      if (!ht_mark_used(base, bf, va_hr))
+        goto failed;
+      hr = base + va_hr;
+      if (!ht_mark_used(base, bf, hr->va_key) || !ht_mark_used(base, bf, hr->va_value))
+        goto failed;
+      size++;
+    }
+  }
+  md->first_free = 0;
+  lmc_um_find_leaks(base, bf);
+  ht->size = size;
   free(bf);
   return 1;
 failed:

@@ -18,6 +18,12 @@ extern int lmc_test_crash_enabled;
 #define lmc_valloc(base, s) lmc_test_valloc_fail(__FILE__, __LINE__, __FUNCTION__, base, s)
 #endif
 
+/*
+ * The process can end between any two writes to a pool, and the next one goes on
+ * from there. The compiler keeps the writes before this in front of those after.
+ */
+#define LMC_IN_ORDER __atomic_signal_fence(__ATOMIC_SEQ_CST)
+
 void lmc_test_crash(const char *file, int line, const char *function);
 size_t lmc_test_valloc_fail(const char *file, int line, const char *function, void *base, size_t s);
 void lmc_clean_string(char *result, const char *source);

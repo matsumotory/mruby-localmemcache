@@ -83,9 +83,8 @@ The pool of `:namespace=>"foo"` is in the file `foo.lmc` of
 `LMC_NAMESPACES_ROOT_PATH` names. `:filename` names the file itself.
 
 `Cache.new` makes a new file with the mode 0600, so that only the user of the
-process, and root, can open the pool; its semaphores have the same mode. A
-process shares a pool with its child processes, and with other processes of the
-same user.
+process, and root, can open the pool. A process shares a pool with its child
+processes, and with other processes of the same user.
 
 All users of the machine can make files in `/var/tmp/localmemcache`. With
 `:namespace`, `Cache.new` raises `Cache::ShmError` when the file is a symbolic
@@ -97,6 +96,20 @@ write to: other users can still take a name in the shared directory first.
 
 `Cache.new` opens the file of `:filename` as it is, whoever owns it, and
 follows symbolic links to it.
+
+## Several processes
+
+One process at a time reads or writes a pool, with a lock on its file (fcntl).
+Another one waits, for 2 seconds at most, and then the method raises
+`Cache::LockTimedOut`. The kernel releases the lock when a process ends. If that
+was in the middle of a `set` or a `delete`, the next process that uses the pool
+brings it into order first: the key has the value from before or the new one,
+and the other keys keep their values. After a `clear`, the pool is empty.
+
+Earlier versions of this gem locked a pool with a semaphore, so the two kinds do
+not see each other's lock. Stop all processes that use a pool with an earlier
+version before you start one with this version. The semaphores that are left
+(`/dev/shm/sem.lmc-*` on Linux) have no use any more and can be removed.
 
 ## Contributing
 
