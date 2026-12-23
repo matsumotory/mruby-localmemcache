@@ -78,3 +78,18 @@ assert('insert data') do
 
   assert_equal nil, (Cache.drop :namespace => "inert_data_test")
 end
+
+assert('Cache#close') do
+  3.times do
+    c = Cache.new :namespace => "close_test", :size_mb => 1
+    c["key"] = "value"
+    c.close
+    # every use of it raises, and another handle reads the same pool
+    assert_raise(Cache::MemoryPoolClosed) { c["key"] }
+    assert_raise(Cache::MemoryPoolClosed) { c.close }
+    d = Cache.new :namespace => "close_test", :size_mb => 1
+    assert_equal "value", d["key"]
+    d.close
+  end
+  Cache.drop :namespace => "close_test"
+end
