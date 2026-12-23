@@ -175,3 +175,14 @@ assert('Cache#set in a pool that is full') do
   c.close
   Cache.drop :namespace => "full_test"
 end
+
+assert('Cache.new and Cache.drop with a name that is not a String') do
+  [1, 1.5, true, :pool, ["pool"]].each do |name|
+    assert_raise(TypeError) { Cache.new :namespace => name, :size_mb => 1 }
+    assert_raise(TypeError) { Cache.new :filename => name, :size_mb => 1 }
+    assert_raise(TypeError) { Cache.drop :namespace => name }
+    assert_raise(TypeError) { Cache.drop :filename => name }
+  end
+  assert_raise(TypeError) { Cache.new :namespace => "type_test", :size_mb => 1, :min_alloc_size => "1" }
+  assert_raise(Cache::ArgError) { Cache.new :size_mb => 1 }
+end
