@@ -30,6 +30,7 @@ int lmc_release_lock_flag(void *base, lmc_error_t *e)
   return 1;
 }
 
+/* Sets result, which has room for 1024 bytes */
 int lmc_namespace_or_filename(char *result, const char *ons, const char *ofn, lmc_error_t *e)
 {
   if (ons) {
@@ -37,16 +38,13 @@ int lmc_namespace_or_filename(char *result, const char *ons, const char *ofn, lm
     return 1;
   }
   if (ofn) {
-    size_t n = strlen(ofn);
-    if (n > 1010) {
-      n = 1010;
-    }
-    char *d = result;
-    if (!lmc_is_filename(ofn)) {
-      strcpy(d, "./");
-      d += 2;
-    }
-    strcpy(d, ofn);
+    /* lmc_file_path_for_namespace() returns up to 1022 bytes */
+    const char *prefix = lmc_is_filename(ofn) ? "" : "./";
+    if (strlen(prefix) + strlen(ofn) > 1022)
+      return lmc_handle_error_with_err_string("lmc_namespace_or_filename", "The filename is too long", "ArgError", 0,
+                                              e);
+    strcpy(result, prefix);
+    strcat(result, ofn);
     return 1;
   }
   lmc_handle_error_with_err_string("lmc_namespace_or_filename", "Need to supply either namespace or filename argument",
@@ -57,8 +55,10 @@ int lmc_namespace_or_filename(char *result, const char *ons, const char *ofn, lm
 int local_memcache_drop_namespace(const char *namespace, const char *filename, int force, lmc_error_t *e)
 {
   char clean_ns[1024];
-  if (!lmc_namespace_or_filename((char *)clean_ns, namespace, filename, e))
+  if (!namespace && !filename)
     return 1;
+  if (!lmc_namespace_or_filename((char *)clean_ns, namespace, filename, e))
+    return 0;
   lmc_clean_namespace((char *)clean_ns, e);
   return 1;
 }
