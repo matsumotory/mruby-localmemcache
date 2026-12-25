@@ -42,14 +42,16 @@ void lmc_free(void *base, size_t chunk);
 lmc_mem_status_t lmc_status(void *base, char *where);
 int is_lmc_already_initialized(void *base);
 void lmc_init_memory(void *ptr, size_t size);
-size_t lmc_get_db_version(void *ptr);
 
 int lmc_um_mark_allocated(void *base, char *bf, size_t va);
+char *lmc_um_new_bitmap(void *base);
 char *lmc_um_new_mem_usage_bitmap(void *base);
 int lmc_um_find_leaks(void *base, char *bf);
 
 lmc_log_descriptor_t *lmc_log_op(void *base, int opid);
 void lmc_log_finish(void *base);
 void lmc_set_min_alloc_size(void *base, size_t s);
+int lmc_is_va_valid(void *base, size_t va);
+size_t lmc_total_shm_size(void *base);
 
 #endif

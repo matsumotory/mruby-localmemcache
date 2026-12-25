@@ -17,9 +17,15 @@
 #define DONE mrb_gc_arena_restore(mrb, 0)
 
 /* :nodoc: */
-static size_t size_t_value(mrb_value i)
+static size_t size_t_value(mrb_state *mrb, mrb_value i)
 {
-  return mrb_nil_p(i) ? 0 : (size_t)mrb_fixnum(i);
+  if (mrb_nil_p(i)) {
+    return 0;
+  }
+  if (!mrb_fixnum_p(i)) {
+    mrb_raise(mrb, E_TYPE_ERROR, "expected an Integer");
+  }
+  return (size_t)mrb_fixnum(i);
 }
 /* :nodoc: */
 static double double_value(mrb_state *mrb, mrb_value i)
@@ -37,10 +43,15 @@ static char *rstring_ptr(mrb_value s)
 */
 
 /* :nodoc: */
-static char *rstring_ptr_null(mrb_value s)
+static char *rstring_ptr_null(mrb_state *mrb, mrb_value s)
 {
-  char *r = mrb_nil_p(s) ? NULL : RSTRING_PTR(s);
-  return r ? r : NULL;
+  if (mrb_nil_p(s)) {
+    return NULL;
+  }
+  if (!mrb_string_p(s)) {
+    mrb_raise(mrb, E_TYPE_ERROR, "expected a String");
+  }
+  return RSTRING_PTR(s);
 }
 
 /* :nodoc: */
@@ -114,30 +125,21 @@ static local_memcache_t *rb_lmc_check_handle_access(mrb_state *mrb, rb_lmc_handl
 /* :nodoc: */
 static void rb_lmc_cache_destructor(mrb_state *mrb, void *p)
 {
-  rb_lmc_handle_t *h;
-  lmc_error_t e;
+  rb_lmc_handle_t *h = (rb_lmc_handle_t *)p;
 
-  h = (rb_lmc_handle_t *)p;
-  if (!h || (h->open == 0) || !h->lmc)
+  if (!h)
     return;
 
-  if (!local_memcache_free(h->lmc, &e)) {
-    mrb_free(mrb, p);
-    rb_lmc_raise_exception(mrb, &e);
-    return;
-  }
+  /* The GC calls this. It does not wait for the lock of the pool, and an error cannot be raised here. */
+  if (h->open && h->lmc)
+    local_memcache_free(h->lmc, NULL);
 
-  mrb_free(mrb, p);
+  mrb_free(mrb, h);
 }
 
 #define LMC_CACHE_KEY "$lmc_cache"
 
 static const struct mrb_data_type lmc_cache_type = {LMC_CACHE_KEY, rb_lmc_cache_destructor};
-
-static mrb_value bool_local_memcache_delete(local_memcache_t *lmc, char *key, size_t n_key)
-{
-  return (local_memcache_delete(lmc, key, n_key) == 1) ? mrb_true_value() : mrb_false_value();
-}
 
 /* :nodoc: */
 static void lmc_check_dict(mrb_state *mrb, mrb_value o)
@@ -156,18 +158,18 @@ static mrb_value Cache_init(mrb_state *mrb, mrb_value self)
   lmc_error_t e;
   rb_lmc_handle_t *h;
 
-  local_memcache_t *l = local_memcache_create(rstring_ptr_null(mrb_hash_get(mrb, o, lmc_rb_sym_namespace(mrb))),
-                                              rstring_ptr_null(mrb_hash_get(mrb, o, lmc_rb_sym_filename(mrb))),
-                                              double_value(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_size_mb(mrb))),
-                                              size_t_value(mrb_hash_get(mrb, o, lmc_rb_sym_min_alloc_size(mrb))), &e);
+  // size_mb first, because to_f can run Ruby code
+  double size_mb = double_value(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_size_mb(mrb)));
+  size_t min_alloc_size = size_t_value(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_min_alloc_size(mrb)));
+  local_memcache_t *l =
+      local_memcache_create(rstring_ptr_null(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_namespace(mrb))),
+                            rstring_ptr_null(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_filename(mrb))), size_mb,
+                            min_alloc_size, &e);
 
   if (!l)
     rb_lmc_raise_exception(mrb, &e);
 
-  h = (rb_lmc_handle_t *)DATA_PTR(self);
-  if (h) {
-    mrb_free(mrb, h);
-  }
+  rb_lmc_cache_destructor(mrb, DATA_PTR(self));
   DATA_TYPE(self) = &lmc_cache_type;
   DATA_PTR(self) = NULL;
 
@@ -194,12 +196,7 @@ static local_memcache_t *get_Cache(mrb_state *mrb, mrb_value self)
 /*
  * call-seq: Cache.drop(*args)
  *
- * Deletes a memory pool.  If the :force option is set, locked semaphores are
- * removed as well.
- *
- * WARNING: Do only call this method with the :force option if you are sure
- * that you really want to remove this memory pool and no more processes are
- * still using it.
+ * Deletes a memory pool.
  *
  * If you delete a pool and other processes still have handles open on it, the
  * status of these handles becomes undefined.  There's no way for a process to
@@ -212,7 +209,8 @@ static local_memcache_t *get_Cache(mrb_state *mrb, mrb_value self)
  * [:force]
  *
  * The memory pool must be specified by either setting the :filename or
- * :namespace option.  The default for :force is false.
+ * :namespace option.  :force has no effect: it removed locked semaphores,
+ * which a pool no longer has.
  */
 static mrb_value Cache__drop(mrb_state *mrb, mrb_value self)
 {
@@ -220,8 +218,8 @@ static mrb_value Cache__drop(mrb_state *mrb, mrb_value self)
   mrb_get_args(mrb, "o", &o);
   lmc_check_dict(mrb, o);
   lmc_error_t e;
-  if (!local_memcache_drop_namespace(rstring_ptr_null(mrb_hash_get(mrb, o, lmc_rb_sym_namespace(mrb))),
-                                     rstring_ptr_null(mrb_hash_get(mrb, o, lmc_rb_sym_filename(mrb))),
+  if (!local_memcache_drop_namespace(rstring_ptr_null(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_namespace(mrb))),
+                                     rstring_ptr_null(mrb, mrb_hash_get(mrb, o, lmc_rb_sym_filename(mrb))),
                                      bool_value(mrb_hash_get(mrb, o, lmc_rb_sym_force(mrb))), &e)) {
     rb_lmc_raise_exception(mrb, &e);
   }
@@ -253,15 +251,25 @@ static mrb_value Cache__disable_test_crash(mrb_state *mrb, mrb_value self)
 static mrb_value Cache__get(mrb_state *mrb, mrb_value self)
 {
   local_memcache_t *lmc = get_Cache(mrb, self);
-  size_t l;
+  size_t l, room;
   char *key;
+  char buf[1024];
   mrb_int n_key;
+  mrb_value value = mrb_nil_value();
 
   mrb_get_args(mrb, "s", &key, &n_key);
-  const char *r = __local_memcache_get(lmc, key, n_key, &l);
-  mrb_value rr = lmc_ruby_string2(mrb, r, l);
-  lmc_unlock_shm_region("local_memcache_get", lmc);
-  return rr;
+  /* The String is made without the lock of the pool, because that can call the GC and raise */
+  int r = local_memcache_get(lmc, key, n_key, buf, sizeof(buf), &l);
+  if (r == 1 && l <= sizeof(buf))
+    return mrb_str_new(mrb, buf, l);
+  for (room = 0; r == 1 && l > room;) {
+    room = l;
+    value = mrb_str_new(mrb, NULL, room);
+    r = local_memcache_get(lmc, key, n_key, RSTRING_PTR(value), room, &l);
+  }
+  if (r == -1)
+    rb_lmc_raise_exception(mrb, &lmc->error);
+  return r == 1 ? mrb_str_resize(mrb, value, l) : mrb_nil_value();
 }
 
 /*
@@ -333,11 +341,15 @@ static mrb_value Cache__clear(mrb_state *mrb, mrb_value self)
  */
 static mrb_value Cache__delete(mrb_state *mrb, mrb_value self)
 {
+  local_memcache_t *lmc = get_Cache(mrb, self);
   char *key;
   mrb_int n_key;
 
   mrb_get_args(mrb, "s", &key, &n_key);
-  return bool_local_memcache_delete(get_Cache(mrb, self), key, n_key);
+  int r = local_memcache_delete(lmc, key, n_key);
+  if (r == -1)
+    rb_lmc_raise_exception(mrb, &lmc->error);
+  return mrb_bool_value(r);
 }
 
 /*
@@ -350,9 +362,10 @@ static mrb_value Cache__close(mrb_state *mrb, mrb_value self)
 {
   lmc_error_t e;
   rb_lmc_handle_t *h = DATA_PTR(self);
-  if (!local_memcache_free(rb_lmc_check_handle_access(mrb, h), &e))
-    rb_lmc_raise_exception(mrb, &e);
+  local_memcache_t *lmc = rb_lmc_check_handle_access(mrb, h);
   h->open = 0;
+  if (!local_memcache_free(lmc, &e))
+    rb_lmc_raise_exception(mrb, &e);
   return mrb_nil_value();
 }
 
@@ -365,6 +378,11 @@ static mrb_value Cache__close(mrb_state *mrb, mrb_value self)
 static mrb_value Cache__size(mrb_state *mrb, mrb_value self)
 {
   local_memcache_t *lmc = get_Cache(mrb, self);
+  if (!lmc_follow(lmc, &lmc->error))
+    rb_lmc_raise_exception(mrb, &lmc->error);
+  /* another process is about to clear it */
+  if (lmc->va_hash == 0)
+    return mrb_fixnum_value(0);
   ht_hash_t *ht = lmc->base + lmc->va_hash;
   return mrb_fixnum_value(ht->size);
 }
@@ -389,10 +407,10 @@ static mrb_value Cache__shm_status(mrb_state *mrb, mrb_value self)
 
   local_memcache_t *lmc = get_Cache(mrb, self);
   if (!lmc_lock_shm_region("shm_status", lmc))
-    return mrb_nil_value();
+    rb_lmc_raise_exception(mrb, &lmc->error);
   lmc_mem_status_t ms = lmc_status(lmc->base, "shm_status");
   if (!lmc_unlock_shm_region("shm_status", lmc))
-    return mrb_nil_value();
+    rb_lmc_raise_exception(mrb, &lmc->error);
 
   mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_cstr(mrb, "free_bytes")), mrb_fixnum_value(ms.total_free_mem));
   mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_cstr(mrb, "total_bytes")), mrb_fixnum_value(ms.total_shm_size));
@@ -437,8 +455,9 @@ static mrb_value Cache__check_consistency(mrb_state *mrb, mrb_value self)
  *
  *  == Default sizes of memory pools
  *
- *  The default size for memory pools is 1024 (MB). It cannot be changed later,
- *  so choose a size that will provide enough space for all your data.  You
+ *  The default size for memory pools is 1024 (MB). A pool keeps the size that
+ *  it was made with, whatever size a later handle asks for, so choose a size
+ *  that will provide enough space for all your data.  You
  *  might consider setting this size to the maximum filesize of your
  *  filesystem.  Also note that while these memory pools may look large on your
  *  disk, they really aren't, because with sparse files only those parts of the
@@ -446,10 +465,9 @@ static mrb_value Cache__check_consistency(mrb_state *mrb, mrb_value self)
  *
  *  == Automatic recovery from crashes
  *
- *  In case a process is terminated while accessing a memory pool, other
- *  processes will wait for the lock up to 2 seconds, and will then try to
- *  resume the aborted operation.  This can also be done explicitly by using
- *  Cache.check(options).
+ *  In case a process is terminated while accessing a memory pool, the kernel
+ *  releases the lock of the pool, and the next process that accesses the pool
+ *  resumes the aborted operation first.
  *
  *  == Clearing memory pools
  *
@@ -458,7 +476,7 @@ static mrb_value Cache__check_consistency(mrb_state *mrb, mrb_value self)
  *  == Environment
  *
  *  If you use the :namespace parameter, the .lmc file for your namespace will
- *  reside in /var/tmp/Cache.  This can be overriden by setting the
+ *  reside in /var/tmp/localmemcache.  This can be overriden by setting the
  *  LMC_NAMESPACES_ROOT_PATH variable in the environment.
  *
  *  == Storing Ruby Objects

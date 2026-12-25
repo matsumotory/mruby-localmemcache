@@ -2,173 +2,76 @@
  * Copyright (c) 2009, Sven C. Koehler
  */
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <fcntl.h>
-#include <sys/stat.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <string.h>
-#include <sys/types.h>
-#include <unistd.h>
 #include <time.h>
+#include <unistd.h>
 #include "lmc_lock.h"
-#include "lmc_common.h"
 
-void lmc_namespacify(char *result, const char *s)
-{
-  char cs[1024];
-  if (lmc_is_filename(s)) {
-    lmc_clean_string(cs, s);
-  } else {
-    strcpy(cs, s);
-  }
-  snprintf(result, 15, "/lmc-%zX", lmc_hash(cs, strlen(cs)));
-}
+/* How long lmc_lock_obtain() waits, in seconds */
+#define LMC_LOCK_TIMEOUT 2
 
-lmc_lock_t *lmc_lock_init(const char *ns, int init, lmc_error_t *e)
-{
-  char namespace[1024];
-  lmc_namespacify(namespace, ns);
-  lmc_lock_t *l = malloc(sizeof(lmc_lock_t));
-  if (!l)
-    return NULL;
-  snprintf((char *)&l->namespace, 1023, "%s", namespace);
-  lmc_handle_error((l->sem = sem_open(l->namespace, O_CREAT, 0600, init)) == NULL, "sem_open", "LockError",
-                   l->namespace, e);
-  if (!l->sem) {
-    free(l);
-    return NULL;
-  }
-  return l;
-}
+/* A lock on a file belongs to the whole process: this one keeps its threads apart. */
+static pthread_mutex_t lmc_process_lock = PTHREAD_MUTEX_INITIALIZER;
 
-void lmc_lock_free(lmc_lock_t *l)
+/* 1 with the lock, 0 while someone else has it, and -1 with errno after an error */
+static int lmc_lock_try(int fd)
 {
-  if (!l)
-    return;
-  if (l->sem) {
-    sem_close(l->sem);
-  }
-  free(l);
-}
+  struct flock fl;
+  int err;
 
-int lmc_clear_namespace_lock(const char *ns)
-{
-  char namespace[1024];
-  lmc_namespacify(namespace, ns);
-  lmc_error_t e;
-  lmc_lock_t *l = lmc_lock_init(namespace, 1, &e);
-  lmc_lock_repair(l);
-  lmc_lock_free(l);
-  return 1;
-}
-
-int lmc_is_locked(lmc_lock_t *l, lmc_error_t *e)
-{
-  if (sem_trywait(l->sem) == -1) {
+  if (pthread_mutex_trylock(&lmc_process_lock) != 0)
+    return 0;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  if (fcntl(fd, F_SETLK, &fl) != -1)
     return 1;
-  } else {
-    sem_post(l->sem);
-    return 0;
-  }
+  err = errno;
+  pthread_mutex_unlock(&lmc_process_lock);
+  errno = err;
+  return err == EACCES || err == EAGAIN || err == EINTR ? 0 : -1;
 }
 
-int lmc_sem_timed_wait(lmc_lock_t *l)
+int lmc_lock_obtain(int fd, char *handle, lmc_error_t *e)
 {
-#ifdef __APPLE__
-  int ret;
-  int time = 0;
-  while (time < 2) {
-    ret = sem_trywait(l->sem);
-    if (ret == 0)
-      return ret;
-    sleep(1);
-    time += 1;
+  struct timespec start, now;
+  struct timespec pause = {0, 20 * 1000};
+  int r = lmc_lock_try(fd);
+
+  if (r == 0) {
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    do {
+      /* a signal can end the pause early */
+      nanosleep(&pause, NULL);
+      if (pause.tv_nsec < 1000 * 1000)
+        pause.tv_nsec *= 2;
+      r = lmc_lock_try(fd);
+      clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (r == 0 && (now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) / 1e9 < LMC_LOCK_TIMEOUT);
   }
-  return ret;
-#else
-  struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-#ifdef DO_TEST_CRASH
-  ts.tv_sec += 1;
-#else
-  ts.tv_sec += 2;
-#endif
-  return sem_timedwait(l->sem, &ts);
-#endif
+  if (r == 0)
+    return lmc_handle_error_with_err_string("lock", "Another process has the lock of the memory pool", "LockTimedOut",
+                                            handle, e);
+  return lmc_handle_error(r == -1, "lock", "LockError", handle, e);
 }
 
-int lmc_sem_timed_wait_mandatory(lmc_lock_t *l)
+void lmc_lock_release(int fd)
 {
-#ifdef __APPLE__
-  return sem_wait(l->sem);
-#else
-  struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-  ts.tv_sec += 60;
-  return sem_timedwait(l->sem, &ts);
-#endif
+  struct flock fl;
+
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_UNLCK;
+  fl.l_whence = SEEK_SET;
+  fcntl(fd, F_SETLK, &fl);
+  pthread_mutex_unlock(&lmc_process_lock);
 }
 
-int lmc_is_lock_working(lmc_lock_t *l, lmc_error_t *e)
+void lmc_lock_close(int fd)
 {
-  if (lmc_sem_timed_wait(l) == -1) {
-    return 0;
-  } else {
-    sem_post(l->sem);
-    return 1;
-  }
-}
-
-void lmc_lock_repair(lmc_lock_t *l)
-{
-#ifdef __APPLE__
-  return;
-#else
-  int v;
-  sem_getvalue(l->sem, &v);
-  if (v == 0) {
-    sem_post(l->sem);
-  }
-  sem_getvalue(l->sem, &v);
-  while (v > 1) {
-    sem_wait(l->sem);
-    sem_getvalue(l->sem, &v);
-  }
-#endif
-}
-
-int lmc_lock_get_value(lmc_lock_t *l)
-{
-  int v = 0;
-  sem_getvalue(l->sem, &v);
-  return v;
-}
-
-int lmc_lock_obtain(const char *where, lmc_lock_t *l, lmc_error_t *e)
-{
-  if (sem_trywait(l->sem) != -1) {
-    return 1;
-  }
-  int r = lmc_sem_timed_wait(l);
-  if (r == -1 && errno == ETIMEDOUT) {
-    lmc_handle_error_with_err_string("sem_timedwait", strerror(errno), "LockTimedOut", 0, e);
-    return 0;
-  }
-  return lmc_handle_error(r, "sem_timedwait", "LockError", l->namespace, e);
-}
-
-int lmc_lock_obtain_mandatory(const char *where, lmc_lock_t *l, lmc_error_t *e)
-{
-  int r = lmc_sem_timed_wait_mandatory(l);
-  if (r == -1 && errno == ETIMEDOUT) {
-    lmc_handle_error_with_err_string("sem_timedwait", strerror(errno), "LockTimedOut", 0, e);
-    return 0;
-  }
-  return lmc_handle_error(r, "sem_wait", "LockError", l->namespace, e);
-}
-
-int lmc_lock_release(const char *where, lmc_lock_t *l, lmc_error_t *e)
-{
-  return lmc_handle_error(sem_post(l->sem) == -1, "sem_post", "LockError", l->namespace, e);
+  pthread_mutex_lock(&lmc_process_lock);
+  close(fd);
+  pthread_mutex_unlock(&lmc_process_lock);
 }

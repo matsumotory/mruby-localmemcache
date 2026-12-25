@@ -12,7 +12,7 @@
 #include <sys/mman.h>
 
 #include "lmc_valloc.h"
-#include "lmc_lock.h"
+#include "lmc_shm.h"
 #include "lmc_common.h"
 
 #undef lmc_valloc
@@ -162,20 +162,18 @@ void lmc_init_memory(void *ptr, size_t size)
 {
   lmc_mem_descriptor_t *md = ptr;
   size_t s = size - sizeof(lmc_mem_descriptor_t);
-  md->first_free = sizeof(lmc_mem_descriptor_t);
-  md->magic = 0xF00D;
-  md->version = LMC_DB_VERSION;
   md->locked = 1;
+  md->va_hash = 0;
+  LMC_IN_ORDER;
+  md->first_free = sizeof(lmc_mem_descriptor_t);
+  md->version = LMC_DB_VERSION;
   md->total_size = s;
+  lmc_log_finish(ptr);
   lmc_mem_chunk_descriptor_t *c = ptr + sizeof(lmc_mem_descriptor_t);
   c->next = 0;
   c->size = s;
-}
-
-size_t lmc_get_db_version(void *ptr)
-{
-  lmc_mem_descriptor_t *md = ptr;
-  return md->version;
+  LMC_IN_ORDER;
+  md->magic = 0xF00D;
 }
 
 size_t lmc_max(size_t a, size_t b)
@@ -222,6 +220,9 @@ size_t lmc_valloc(void *base, size_t size)
   size_t r = 0;
   if (c->size - s < sizeof(lmc_mem_chunk_descriptor_t)) {
     s = c->size;
+  }
+  if (!lmc_shm_reserve((size_t)((void *)c - base) + c->size - s, s)) {
+    return 0;
   }
   // -----------------           -------------------
   // | chunk         |   wanted: |                 |
@@ -435,65 +436,42 @@ void lmc_um_setbit(char *bf, size_t i, size_t v)
     *bf &= ~(1 << (i % 8));
 }
 
+/* The first bit from i on, before end, that has the value v, or end */
+static size_t lmc_um_find_bit(char *bf, size_t i, size_t end, int v)
+{
+  size_t same;
+  memset(&same, v ? 0 : 0xFF, sizeof(same));
+  while (i < end) {
+    /* eight bytes of the bitmap at a time, from the start of a byte */
+    if (i % 8 == 0 && end - i >= sizeof(same) * 8 && memcmp(bf + i / 8, &same, sizeof(same)) == 0) {
+      i += sizeof(same) * 8;
+      continue;
+    }
+    if (lmc_um_getbit(bf, i) == v)
+      break;
+    ++i;
+  }
+  return i;
+}
+
+/* Frees what is not marked in the bitmap */
 int lmc_um_find_leaks(void *base, char *bf)
 {
-  lmc_mem_descriptor_t *md = base;
-  size_t i;
-  int gap = 0;
-  size_t gs = 0;
-  size_t m;
-  size_t gap_count = 0;
-  size_t space = 0;
-  memset(&m, 0xFF, sizeof(m));
-  size_t tts = lmc_total_shm_size(md);
-  for (i = 0; i < tts; ++i) {
-    if (!gap) {
-      size_t *b = (void *)bf + i / 8;
-      size_t ee = tts - sizeof(size_t) * 8;
-      while (i < ee && *b == m) {
-        i += sizeof(size_t) * 8;
-        b++;
-      }
-    }
-    if (lmc_um_getbit(bf, i) == 0) {
-      if (!gap) {
-        gs = i;
-        gap = 1;
-        gap_count++;
-      }
-    } else {
-      if (gap) {
-        gap = 0;
-        space += i - gs;
-        __lmc_free(base, gs, i - gs);
-      }
-    }
-  }
-  if (gap) {
-    gap = 0;
-    space += i - gs;
-    __lmc_free(base, gs, i - gs);
+  size_t tts = lmc_total_shm_size(base);
+  size_t start, end;
+  for (end = 0; (start = lmc_um_find_bit(bf, end, tts, 0)) < tts;) {
+    end = lmc_um_find_bit(bf, start, tts, 1);
+    __lmc_free(base, start, end - start);
   }
   return 1;
 }
 
 int lmc_um_check_unmarked(void *base, char *bf, size_t va, size_t size)
 {
-  size_t i;
-  size_t n;
-  memset(&n, 0x0, sizeof(n));
-  size_t end = va + size;
-  for (i = va; i < va + size; ++i) {
-    size_t *b = (void *)bf + i / 8;
-    size_t ee = end - sizeof(size_t) * 8;
-    while (i < ee && *b == n) {
-      i += sizeof(size_t) * 8;
-      b++;
-    }
-    if (lmc_um_getbit(bf, i) != 0) {
-      printf("i: %zd marked!\n", i);
-      return 0;
-    }
+  size_t i = lmc_um_find_bit(bf, va, va + size, 1);
+  if (i < va + size) {
+    printf("i: %zd marked!\n", i);
+    return 0;
   }
   return 1;
 }
@@ -536,14 +514,24 @@ int lmc_um_mark_allocated(void *base, char *bf, size_t va)
   return r;
 }
 
+char *lmc_um_new_bitmap(void *base)
+{
+  size_t ts = ((lmc_total_shm_size(base) + 7) / 8);
+  char *bf = calloc(1, ts);
+  if (bf && !lmc_um_mark(base, bf, 0, sizeof(lmc_mem_descriptor_t))) {
+    free(bf);
+    return 0;
+  }
+  return bf;
+}
+
 char *lmc_um_new_mem_usage_bitmap(void *base)
 {
   lmc_mem_descriptor_t *md = base;
-  size_t ts = ((lmc_total_shm_size(md) + 7) / 8);
-  char *bf = calloc(1, ts);
+  char *bf = lmc_um_new_bitmap(base);
   size_t va = md->first_free;
-  if (!lmc_um_mark(base, bf, 0, sizeof(lmc_mem_descriptor_t)))
-    goto failed;
+  if (!bf)
+    return 0;
   lmc_mem_chunk_descriptor_t *c;
   while (va) {
     c = base + va;

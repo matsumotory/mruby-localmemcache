@@ -58,8 +58,9 @@ void lmc_init();
  *
  *  == Default sizes of memory pools
  *
- *  The default size for memory pools is 1024 (MB). It cannot be changed later,
- *  so choose a size that will provide enough space for all your data.  You
+ *  The default size for memory pools is 1024 (MB). A pool keeps the size that
+ *  it was made with, whatever size a later handle asks for, so choose a size
+ *  that will provide enough space for all your data.  You
  *  might consider setting this size to the maximum filesize of your
  *  filesystem.  Also note that while these memory pools may look large on your
  *  disk, they really aren't, because with sparse files only those parts of the
@@ -67,10 +68,9 @@ void lmc_init();
  *
  *  == Automatic recovery from crashes
  *
- *  In case a process is terminated while accessing a memory pool, other
- *  processes will wait for the lock up to 2 seconds, and will then try to
- *  resume the aborted operation.  This can also be done explicitly by using
- *  LocalMemCache.check(options).
+ *  In case a process is terminated while accessing a memory pool, the kernel
+ *  releases the lock of the pool, and the next process that accesses the pool
+ *  resumes the aborted operation first.
  *
  *  == Clearing memory pools
  *
@@ -86,11 +86,8 @@ void lmc_init();
 
 typedef struct {
   char *namespace;
-  size_t size;
   lmc_shm_t *shm;
   size_t va_hash;
-  lmc_lock_t *lock;
-  lmc_lock_t *root_lock;
   void *base;
   lmc_error_t error;
 } local_memcache_t;
@@ -138,12 +135,25 @@ local_memcache_t *local_memcache_create(const char *namespace, const char *filen
 char *local_memcache_get_new(local_memcache_t *lmc, const char *key, size_t n_key, size_t *n_value);
 
 /*
+ *  Retrieve string value from hashtable into buf, which has room for n_buf
+ *  bytes.
+ *
+ *  It will return 1 with the length of the value in n_value, 0 when the
+ *  hashtable does not have the key, and -1 after an error.  A value that is
+ *  longer than n_buf is not copied: call it again with a buffer of that length.
+ */
+int local_memcache_get(local_memcache_t *lmc, const char *key, size_t n_key, char *buf, size_t n_buf, size_t *n_value);
+
+/*
  *  Set string value in hashtable.
  */
 int local_memcache_set(local_memcache_t *lmc, const char *key, size_t n_key, const char *value, size_t n_value);
 
 /*
  *  Deletes key from hashtable.
+ *
+ *  It will return 1, 0 when the hashtable does not have the key, and -1 after
+ *  an error.
  */
 int local_memcache_delete(local_memcache_t *lmc, char *key, size_t n_key);
 
@@ -177,9 +187,8 @@ int local_memcache_free(local_memcache_t *lmc, lmc_error_t *e);
  *   local_memcache_iterate(lmc, (void *) &c, &s, my_collect);
  *
  * The memory pool will be locked while iteration takes place, so try to make
- * sure you can iterate within under 2 seconds otherwise other waiting
- * processes will try to remove the lock (2 seconds is the timeout for
- * triggering the automatic recovery.)
+ * sure you can iterate within under 2 seconds otherwise the operations of
+ * other processes will fail (LockTimedOut).
  *
  */
 int local_memcache_iterate(local_memcache_t *lmc, void *ctx, ht_iter_status_t *s, LMC_ITERATOR_P(iter));
@@ -193,12 +202,8 @@ int local_memcache_iterate(local_memcache_t *lmc, void *ctx, ht_iter_status_t *s
 int local_memcache_random_pair_new(local_memcache_t *lmc, char **r_key, size_t *n_key, char **r_value, size_t *n_value);
 
 /*
- * Deletes a memory pool.  If force is 1, locked semaphores are
- * removed as well.
- *
- * WARNING: Do only call this method with the force option if you are sure
- * that you really want to remove this memory pool and no more processes are
- * still using it.
+ * Deletes a memory pool.  force has no effect: it removed locked semaphores,
+ * which a pool no longer has.
  *
  * If you delete a pool and other processes still have handles open on it, the
  * status of these handles becomes undefined.  There's no way for a process to
@@ -209,23 +214,14 @@ int local_memcache_random_pair_new(local_memcache_t *lmc, char **r_key, size_t *
  * namespace parameter.
  */
 int local_memcache_drop_namespace(const char *namespace, const char *filename, int force, lmc_error_t *e);
-/*
- * Tries to repair a corrupt namespace.  Usually one doesn't call this method
- * directly, it's invoked automatically when operations time out.
- *
- * The memory pool must be specified by either setting the filename or
- * namespace parameter.
- */
-int local_memcache_check_namespace(const char *namespace, const char *filename, lmc_error_t *e);
-
-/* internal, do not use */
-const char *__local_memcache_get(local_memcache_t *lmc, const char *key, size_t n_key, size_t *n_value);
-
 /* internal, do not use */
 const char *__local_memcache_get_by_no_lock(local_memcache_t *lmc, const char *key, size_t n_key, size_t *n_value);
 
-/* internal, do not use */
-int __local_memcache_random_pair(local_memcache_t *lmc, char **r_key, size_t *n_key, char **r_value, size_t *n_value);
+/*
+ * internal, do not use: goes on with a pool that another process has cleared
+ * and made larger. va_hash is 0 while the other process does that.
+ */
+int lmc_follow(local_memcache_t *lmc, lmc_error_t *e);
 
 /* internal, do not use */
 int lmc_lock_shm_region(const char *who, local_memcache_t *lmc);
